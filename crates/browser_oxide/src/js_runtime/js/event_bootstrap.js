@@ -18,6 +18,10 @@
         return ev;
     };
 
+    if (typeof globalThis.__bo_install_activation_minter === 'function') {
+        globalThis.__bo_install_activation_minter(_markTrusted);
+    }
+
     class Event {
         constructor(type, options = {}) {
             this.type = type;
@@ -42,9 +46,13 @@
         stopPropagation() { this._stopped = true; }
         stopImmediatePropagation() { this._stopped = true; this._stoppedImmediate = true; }
         composedPath() {
-            const path = [];
-            let node = this.target;
+            if (!this.target) return [];
+            const path = [this.target];
+            let node = this.target.parentNode;
             while (node) { path.push(node); node = node.parentNode; }
+            if (path[path.length - 1] === globalThis.document && this.type !== 'load') {
+                path.push(globalThis);
+            }
             return path;
         }
         // Phase constants
@@ -378,61 +386,66 @@
             throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
         }
         event.target = this;
-        const nodeId = _getNodeIdOrMinusOne(this);
 
-        // Build propagation path (target → root) if it's a DOM node.
-        // Real Chrome's EventTarget.prototype.dispatchEvent handles the
-        // tree-walk automatically if 'this' is a Node.
+        // Build propagation path (target's parent -> document -> window).
         const path = [];
-        if (nodeId !== -1 && this.parentNode !== undefined) {
-            let current = this;
-            while (current) {
-                path.push(current);
-                current = current.parentNode;
-            }
+        let ancestor = this.parentNode || null;
+        while (ancestor) {
+            path.push(ancestor);
+            ancestor = ancestor.parentNode || null;
+        }
+        const reachesDocument = (this === globalThis.document) || (path.length > 0 && path[path.length - 1] === globalThis.document);
+        if (reachesDocument && event.type !== "load") {
+            path.push(globalThis);
         }
 
-        // Capture phase (root → target)
+        event._stopped = false;
+        event._stoppedImmediate = false;
+
+        // 1. Capturing phase (root -> parent of target)
         if (path.length > 0 && !event._stopped) {
-            for (let i = path.length - 1; i > 0; i--) {
+            for (let i = path.length - 1; i >= 0; i--) {
                 event.currentTarget = path[i];
-                event.eventPhase = 1;
+                event.eventPhase = Event.CAPTURING_PHASE; // 1
                 _fireListeners(path[i], event, true);
                 if (event._stopped) break;
             }
         }
 
-        // Target phase
+        // 2. Target phase (at target: capture then bubble listeners)
         if (!event._stopped) {
             event.currentTarget = this;
-            event.eventPhase = 2;
-            _fireListeners(this, event, false);
+            event.eventPhase = Event.AT_TARGET; // 2
             _fireListeners(this, event, true);
+            if (!event._stoppedImmediate) {
+                _fireListeners(this, event, false);
+            }
         }
 
-        // Bubble phase (target → root)
+        // 3. Bubbling phase (parent of target -> root)
         if (path.length > 0 && !event._stopped && event.bubbles) {
-            for (let i = 1; i < path.length; i++) {
+            for (let i = 0; i < path.length; i++) {
                 event.currentTarget = path[i];
-                event.eventPhase = 3;
+                event.eventPhase = Event.BUBBLING_PHASE; // 3
                 _fireListeners(path[i], event, false);
                 if (event._stopped) break;
             }
         }
 
-        event.eventPhase = 0;
+        event.eventPhase = Event.NONE; // 0
         event.currentTarget = null;
         return !event.defaultPrevented;
     };
 
     function _fireListeners(target, event, capturePhase) {
-        // --- 1. Fire on* handler (Target phase only, not capture phase) ---
+        // --- 1. Fire on* handler (Target / Bubbling phase, not capture phase) ---
         if (!capturePhase && !event._stoppedImmediate) {
             const handlerName = `on${event.type}`;
             const handler = target[handlerName];
             if (typeof handler === "function") {
                 try {
-                    handler.call(target, event);
+                    const ret = handler.call(target, event);
+                    if (ret === false) event.preventDefault();
                 } catch (e) {
                     console.error(e);
                 }
@@ -441,20 +454,24 @@
 
         // --- 2. Fire registered listeners ---
         const listeners = _getListeners(target, event.type);
-        const toRemove = [];
-        for (let i = 0; i < listeners.length; i++) {
-            const l = listeners[i];
+        const currentListeners = listeners.slice();
+        for (let i = 0; i < currentListeners.length; i++) {
+            const l = currentListeners[i];
             if (l.capture !== capturePhase) continue;
             if (event._stoppedImmediate) break;
-            if (typeof l.callback === "function") {
-                l.callback.call(target, event);
-            } else if (l.callback && typeof l.callback.handleEvent === "function") {
-                l.callback.handleEvent(event);
+            if (l.once) {
+                const idx = listeners.indexOf(l);
+                if (idx !== -1) listeners.splice(idx, 1);
             }
-            if (l.once) toRemove.push(i);
-        }
-        for (let i = toRemove.length - 1; i >= 0; i--) {
-            listeners.splice(toRemove[i], 1);
+            try {
+                if (typeof l.callback === "function") {
+                    l.callback.call(target, event);
+                } else if (l.callback && typeof l.callback.handleEvent === "function") {
+                    l.callback.handleEvent(event);
+                }
+            } catch (e) {
+                console.error(e);
+            }
         }
     }
 
@@ -574,6 +591,22 @@
     // the Node prototype chain — do not reassign it here or the
     // `document instanceof EventTarget` check will break.
 
+    // Prototype descriptor bypass for form field values (React/Vue/Preact compatibility)
+    function __browserOxide_setFieldValue(el, field, value) {
+        try {
+            let proto = Object.getPrototypeOf(el);
+            let desc;
+            while (proto && !((desc = Object.getOwnPropertyDescriptor(proto, field)) && desc.set)) {
+                proto = Object.getPrototypeOf(proto);
+            }
+            if (desc && desc.set) {
+                desc.set.call(el, value);
+                return;
+            }
+        } catch (_e) {}
+        el[field] = value;
+    }
+
     // Privileged handoff of the trusted-event minter (behavioral E1/E2). Our
     // init scripts (humanize.js) capture this into a closure and `delete` it
     // synchronously at their top — before any page script runs — so page JS
@@ -585,6 +618,21 @@
             configurable: true,
             enumerable: false,
             writable: false,
+        });
+    } catch (_) { /* ignore */ }
+
+    try {
+        Object.defineProperty(globalThis, '__browserOxide_setFieldValue', {
+            value: __browserOxide_setFieldValue,
+            configurable: true,
+            enumerable: false,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, '__obscura_setFieldValue', {
+            value: __browserOxide_setFieldValue,
+            configurable: true,
+            enumerable: false,
+            writable: true,
         });
     } catch (_) { /* ignore */ }
 })(globalThis);

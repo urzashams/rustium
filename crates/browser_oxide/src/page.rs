@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Error type returned by [`Page`] navigation and interaction methods.
+pub type PageError = deno_core::error::AnyError;
+
 /// Whether a URL is a "secure context" per WICG/secure-contexts §3.2.
 /// Secure: https, wss, file, plus http://localhost / http://127.0.0.1 /
 /// http://[::1] / *.localhost loopback exceptions. Drives `isSecureContext`
@@ -674,6 +677,103 @@ impl Page {
         }
     }
 
+    /// Settle any pending synthetic navigation queued by JS (e.g. form submission,
+    /// link click, location assignment).
+    ///
+    /// Reads and clears `__pendingNavigation`. If present, issues the corresponding
+    /// HTTP request (GET or POST with serialized form body) reusing the active session,
+    /// reloads the page with the response HTML, and runs the event loop until idle.
+    ///
+    /// Returns `Ok(true)` if a synthetic navigation was settled, or `Ok(false)` if none was pending.
+    pub async fn settle_synthetic_navigation(&mut self) -> Result<bool, PageError> {
+        const PENDING_NAV_JS: &str = r#"(function(){
+            const browser_oxide = globalThis._browser_oxide;
+            const p = (browser_oxide && browser_oxide.__pendingNavigation) || globalThis.__pendingNavigation;
+            if (browser_oxide) browser_oxide.__pendingNavigation = null;
+            try { globalThis.__pendingNavigation = null; } catch(_) {}
+            return p ? JSON.stringify({url: p.url, method: p.method || 'GET', body: p.body, kind: p.kind}) : '';
+        })()"#;
+
+        let pending_info = self
+            .event_loop
+            .execute_script(PENDING_NAV_JS)
+            .unwrap_or_default();
+        self.event_loop.reset_nav_pending();
+
+        if pending_info.is_empty() {
+            return Ok(false);
+        }
+
+        let p: deno_core::serde_json::Value = deno_core::serde_json::from_str(&pending_info)
+            .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?;
+        let pending_url = p["url"].as_str().unwrap_or_default();
+        if pending_url.is_empty() {
+            return Ok(false);
+        }
+
+        let pending_method = p["method"].as_str().unwrap_or("GET");
+        let pending_body = p["body"].as_str();
+
+        let next_url = match Self::resolve_url(&self.url, pending_url) {
+            Some(u) => u,
+            None => return Ok(false),
+        };
+
+        let client = if let Some(c) = crate::js_runtime::extensions::fetch_ext::fetch_client() {
+            c
+        } else {
+            let profile = {
+                let op_state = self.event_loop.runtime_mut().op_state();
+                let state = op_state.borrow();
+                state
+                    .try_borrow::<crate::js_runtime::extensions::stealth_ext::StealthState>()
+                    .and_then(|s| s.profile.clone())
+                    .unwrap_or_else(crate::stealth::presets::chrome_148_linux)
+            };
+            crate::net::HttpClient::shared(&profile)
+                .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?
+        };
+
+        let resp = if pending_method.eq_ignore_ascii_case("POST") {
+            let origin = url::Url::parse(&self.url)
+                .ok()
+                .and_then(|u| u.origin().ascii_serialization().into())
+                .unwrap_or_default();
+            let post_headers = vec![
+                (
+                    "content-type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ),
+                ("origin".to_string(), origin),
+                ("referer".to_string(), self.url.clone()),
+            ];
+            client
+                .post_bytes_follow(
+                    &next_url,
+                    pending_body.unwrap_or("").as_bytes(),
+                    &post_headers,
+                    10,
+                )
+                .await
+                .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?
+        } else {
+            client
+                .get_follow(&next_url, 10)
+                .await
+                .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?
+        };
+
+        let html = resp.text();
+        let resp_url = resp.url.clone();
+        self.reload_html(&html, &resp_url);
+        let _ = self
+            .event_loop
+            .run_until_idle(Duration::from_millis(500))
+            .await;
+
+        Ok(true)
+    }
+
     /// Create a page with a specific URL.
     pub async fn from_html_with_url(
         html: &str,
@@ -725,7 +825,11 @@ impl Page {
         let mut event_loop = BrowserEventLoop::new(runtime);
 
         // Set location.href (URL-state setup, not a real navigation).
-        let url_js = url.replace('\\', "\\\\").replace('\'', "\\'");
+        let url_js = url
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
         event_loop
             .execute_script(&format!("location.href = '{}';", url_js))
             .ok();
@@ -1105,6 +1209,103 @@ impl Page {
         "#,
             sel, text_escaped
         ))
+    }
+
+    /// Return all cookies stored in the shared session.
+    pub async fn cookies(&self) -> Vec<crate::net::CookieInfo> {
+        let cookies = crate::net::shared_session().cookies;
+        let res = cookies.lock().await.get_all_cookies();
+        res
+    }
+
+    /// Set cookies into the shared session jar.
+    pub async fn set_cookies(&self, cookies: Vec<crate::net::CookieInfo>) {
+        let jar = crate::net::shared_session().cookies;
+        jar.lock().await.set_cookies_from_vec(cookies);
+    }
+
+    /// Clear all cookies in the shared session jar.
+    pub async fn clear_cookies(&self) {
+        let jar = crate::net::shared_session().cookies;
+        jar.lock().await.clear_all();
+    }
+
+    /// Export the browser storage state (cookies + localStorage + sessionStorage).
+    pub fn export_storage_state(
+        &mut self,
+    ) -> Result<deno_core::serde_json::Value, deno_core::error::AnyError> {
+        let cookies = crate::net::shared_session()
+            .cookies
+            .try_lock()
+            .map(|j| j.get_all_cookies())
+            .unwrap_or_default();
+        let origins_json = self.evaluate(
+            r#"(() => {
+                const origins = [];
+                const ls = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                    const k = localStorage.key(i);
+                    ls.push([k, localStorage.getItem(k)]);
+                }
+                const ss = [];
+                for (let i = 0; i < sessionStorage.length; i++) {
+                    const k = sessionStorage.key(i);
+                    ss.push([k, sessionStorage.getItem(k)]);
+                }
+                const origin = globalThis.location ? globalThis.location.origin : "";
+                if (origin && origin !== "null") {
+                    origins.push({ origin, localStorage: ls, sessionStorage: ss });
+                }
+                return JSON.stringify(origins);
+            })()"#,
+        )?;
+        let origins: deno_core::serde_json::Value = deno_core::serde_json::from_str(&origins_json)
+            .unwrap_or_else(|_| deno_core::serde_json::json!([]));
+        Ok(deno_core::serde_json::json!({
+            "cookies": cookies,
+            "origins": origins,
+        }))
+    }
+
+    /// Restore browser storage state (cookies + localStorage + sessionStorage).
+    pub fn restore_storage_state(
+        &mut self,
+        state: &deno_core::serde_json::Value,
+    ) -> Result<(), deno_core::error::AnyError> {
+        if let Some(cookies_val) = state.get("cookies") {
+            if let Ok(cookies) = deno_core::serde_json::from_value::<Vec<crate::net::CookieInfo>>(
+                cookies_val.clone(),
+            ) {
+                if let Ok(mut jar) = crate::net::shared_session().cookies.try_lock() {
+                    jar.set_cookies_from_vec(cookies);
+                }
+            }
+        }
+        if let Some(origins_val) = state.get("origins").and_then(|o| o.as_array()) {
+            let origins_str = deno_core::serde_json::to_string(origins_val)?;
+            let script = format!(
+                r#"(() => {{
+                    const origins = {origins_str};
+                    const curOrigin = globalThis.location ? globalThis.location.origin : "";
+                    for (const entry of origins) {{
+                        if (entry.origin === curOrigin || !curOrigin || curOrigin === "null" || curOrigin === "about:blank") {{
+                            if (Array.isArray(entry.localStorage)) {{
+                                for (const [k, v] of entry.localStorage) {{
+                                    try {{ localStorage.setItem(k, v); }} catch (_) {{}}
+                                }}
+                            }}
+                            if (Array.isArray(entry.sessionStorage)) {{
+                                for (const [k, v] of entry.sessionStorage) {{
+                                    try {{ sessionStorage.setItem(k, v); }} catch (_) {{}}
+                                }}
+                            }}
+                        }}
+                    }}
+                }})()"#
+            );
+            let _ = self.evaluate(&script);
+        }
+        Ok(())
     }
 
     /// Get the page URL.

@@ -13,7 +13,6 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Yury Fedoseev"]
 repository = "https://github.com/yfedoseev/browser_oxide"
-homepage = "https://github.com/yfedoseev/browser_oxide"
 rust-version = "1.91"
 
 # Central lint policy. CI runs `cargo clippy --workspace -- -D warnings`;
@@ -45,8 +44,6 @@ browser_oxide = { version = "0.1.3", path = "crates/browser_oxide" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-tracing = "0.1"
 
 [profile.release]
 opt-level = 3

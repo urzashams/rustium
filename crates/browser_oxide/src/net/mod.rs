@@ -28,7 +28,7 @@ use crate::stealth::StealthProfile;
 use alt_svc::AltSvcCache;
 use boring2::ssl::SslConnector;
 use bytes::Bytes;
-use cookies::CookieJar;
+pub use cookies::{CookieInfo, CookieJar};
 use error::NetError;
 use http2::client::SendRequest;
 use pool::ConnectionPool;
@@ -660,10 +660,11 @@ impl HttpClient {
         headers: &[(String, String)],
     ) -> Result<Response, NetError> {
         let parsed = Url::parse(url)?;
+        let is_http = parsed.scheme() == "http";
         let host = parsed
             .host_str()
             .ok_or_else(|| NetError::Http(format!("no host in URL: {url}")))?;
-        let port = parsed.port().unwrap_or(443);
+        let port = parsed.port().unwrap_or(if is_http { 80 } else { 443 });
 
         let mut hdrs: Vec<(String, String)> = headers
             .iter()
@@ -679,6 +680,28 @@ impl HttpClient {
             if let Some(cookie_str) = jar.cookies_for(&parsed) {
                 insert_before_priority(&mut hdrs, "cookie".to_string(), cookie_str);
             }
+        }
+
+        if is_http {
+            let mut tcp_stream = tcp::connect_via_proxy(
+                host,
+                port,
+                std::time::Duration::from_secs(10),
+                Some(&self.dns_cache),
+                self.proxy.as_ref(),
+            )
+            .await?;
+            let path = if parsed.query().is_some() {
+                format!("{}?{}", parsed.path(), parsed.query().unwrap())
+            } else {
+                parsed.path().to_string()
+            };
+            let raw = h1_client::send_get(&mut tcp_stream, host, &path, &hdrs).await?;
+            let response = self.build_response_from_raw(raw, url).await?;
+            self.learn_alt_svc(url, &response.headers).await;
+            let _ = self.learn_accept_ch(host, &response.headers).await;
+            self.store_set_cookies(&parsed, &response.set_cookies).await;
+            return Ok(response);
         }
 
         let response = 'h2: {
@@ -788,10 +811,11 @@ impl HttpClient {
         }
 
         let parsed = Url::parse(url)?;
+        let is_http = parsed.scheme() == "http";
         let host = parsed
             .host_str()
             .ok_or_else(|| NetError::Http(format!("no host in URL: {url}")))?;
-        let port = parsed.port().unwrap_or(443);
+        let port = parsed.port().unwrap_or(if is_http { 80 } else { 443 });
 
         // Browser-aware nav headers. For Chrome, may upgrade to high-entropy
         // Client Hints if this origin has sent Accept-CH. Firefox profiles
@@ -808,6 +832,28 @@ impl HttpClient {
             if let Some(cookie_str) = jar.cookies_for(&parsed) {
                 insert_before_priority(&mut hdrs, "cookie".to_string(), cookie_str);
             }
+        }
+
+        if is_http {
+            let mut tcp_stream = tcp::connect_via_proxy(
+                host,
+                port,
+                std::time::Duration::from_secs(10),
+                Some(&self.dns_cache),
+                self.proxy.as_ref(),
+            )
+            .await?;
+            let path = if parsed.query().is_some() {
+                format!("{}?{}", parsed.path(), parsed.query().unwrap())
+            } else {
+                parsed.path().to_string()
+            };
+            let raw = h1_client::send_get(&mut tcp_stream, host, &path, &hdrs).await?;
+            let response = self.build_response_from_raw(raw, url).await?;
+            self.learn_alt_svc(url, &response.headers).await;
+            let _ = self.learn_accept_ch(host, &response.headers).await;
+            self.store_set_cookies(&parsed, &response.set_cookies).await;
+            return Ok(response);
         }
 
         // Try HTTP/2 with automatic stale-connection recovery. If the pooled
@@ -1105,10 +1151,11 @@ impl HttpClient {
         headers: &[(String, String)],
     ) -> Result<Response, NetError> {
         let parsed = Url::parse(url)?;
+        let is_http = parsed.scheme() == "http";
         let host = parsed
             .host_str()
             .ok_or_else(|| NetError::Http(format!("no host in URL: {url}")))?;
-        let port = parsed.port().unwrap_or(443);
+        let port = parsed.port().unwrap_or(if is_http { 80 } else { 443 });
 
         let mut hdrs: Vec<(String, String)> = headers
             .iter()
@@ -1125,6 +1172,27 @@ impl HttpClient {
             if let Some(cookie_str) = jar.cookies_for(&parsed) {
                 hdrs.push(("cookie".to_string(), cookie_str));
             }
+        }
+
+        if is_http {
+            let mut tcp_stream = tcp::connect_via_proxy(
+                host,
+                port,
+                std::time::Duration::from_secs(10),
+                Some(&self.dns_cache),
+                self.proxy.as_ref(),
+            )
+            .await?;
+            let path = if parsed.query().is_some() {
+                format!("{}?{}", parsed.path(), parsed.query().unwrap())
+            } else {
+                parsed.path().to_string()
+            };
+            let raw = h1_client::send_post(&mut tcp_stream, host, &path, &hdrs, body).await?;
+            let response = self.build_response_from_raw(raw, url).await?;
+            let _ = self.learn_accept_ch(host, &response.headers).await;
+            self.store_set_cookies(&parsed, &response.set_cookies).await;
+            return Ok(response);
         }
 
         // Env-gated POST body dump
@@ -1262,10 +1330,11 @@ impl HttpClient {
         }
 
         let parsed = Url::parse(url)?;
+        let is_http = parsed.scheme() == "http";
         let host = parsed
             .host_str()
             .ok_or_else(|| NetError::Http(format!("no host in URL: {url}")))?;
-        let port = parsed.port().unwrap_or(443);
+        let port = parsed.port().unwrap_or(if is_http { 80 } else { 443 });
 
         // Browser-aware nav headers (Chrome may upgrade with high-entropy
         // Client Hints if origin sent Accept-CH; Firefox profiles skip).
@@ -1317,6 +1386,27 @@ impl HttpClient {
             if let Some(cookie_str) = jar.cookies_for(&parsed) {
                 insert_before_priority(&mut hdrs, "cookie".to_string(), cookie_str);
             }
+        }
+
+        if is_http {
+            let mut tcp_stream = tcp::connect_via_proxy(
+                host,
+                port,
+                std::time::Duration::from_secs(10),
+                Some(&self.dns_cache),
+                self.proxy.as_ref(),
+            )
+            .await?;
+            let path = if parsed.query().is_some() {
+                format!("{}?{}", parsed.path(), parsed.query().unwrap())
+            } else {
+                parsed.path().to_string()
+            };
+            let raw = h1_client::send_post(&mut tcp_stream, host, &path, &hdrs, body).await?;
+            let response = self.build_response_from_raw(raw, url).await?;
+            let _ = self.learn_accept_ch(host, &response.headers).await;
+            self.store_set_cookies(&parsed, &response.set_cookies).await;
+            return Ok(response);
         }
 
         // Same stale-connection recovery as GET.

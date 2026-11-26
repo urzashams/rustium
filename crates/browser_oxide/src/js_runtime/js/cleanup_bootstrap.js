@@ -663,6 +663,9 @@
         const _BASELINE_ALWAYS = [
             '_browser_oxide', '__cookieWrites', '__scriptErrors',
             '__bo_input_events', '__jsCookies',
+            '__browserOxide_setFieldValue', '__browserOxide_markTrusted',
+            '__browserOxide_dispatchDomEvent', '__obscura_setFieldValue',
+            '__obscura_markTrusted', '__obscura_dispatchDomEvent',
         ];
 
         // `on*` handlers need value-level treatment, not just key-level.

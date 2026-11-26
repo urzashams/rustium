@@ -354,7 +354,10 @@ name = "browser_oxide_mcp"
 version = "0.1.3"
 dependencies = [
  "browser_oxide",
+ "serde",
  "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

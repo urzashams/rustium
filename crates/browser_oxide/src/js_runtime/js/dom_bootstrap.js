@@ -1,4 +1,9 @@
 ((globalThis) => {
+    let _markActivationTrusted = event => event;
+    globalThis.__bo_install_activation_minter = mint => {
+        _markActivationTrusted = mint;
+        delete globalThis.__bo_install_activation_minter;
+    };
     const core = Deno.core;
     const ops = core.ops;
     const _nodeIds = new WeakMap();
@@ -639,6 +644,25 @@
         });
     }
 
+    function _isSubmitButton(el) {
+        if (!el || !el.tagName) return false;
+        const tag = el.tagName.toLowerCase();
+        const type = ((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+        if (tag === "button") return type !== "reset" && type !== "button";
+        if (tag === "input") return type === "submit" || type === "image";
+        return false;
+    }
+
+    function _getControlForm(el) {
+        if (!el || typeof el.getAttribute !== "function") return null;
+        const formAttr = el.getAttribute("form");
+        if (formAttr && globalThis.document && globalThis.document.getElementById) {
+            const target = globalThis.document.getElementById(formAttr);
+            if (target && target.tagName === "FORM") return target;
+        }
+        return el.closest ? el.closest("form") : null;
+    }
+
     class Element extends Node {
         get tagName() { return ops.op_dom_get_tag_name(_getNodeId(this)).toUpperCase(); }
         get localName() { return ops.op_dom_get_tag_name(_getNodeId(this)); }
@@ -1017,8 +1041,125 @@
             if (!this._style) this._style = _createStyleProxy(_getNodeId(this));
             return this._style;
         }
-        // Interaction stubs
-        click() { this.dispatchEvent(new Event("click", { bubbles: true })); }
+        // Interaction
+        click() {
+            // Disabled check
+            if (this.disabled || this.hasAttribute('disabled')) {
+                const tag = (this.tagName || '').toUpperCase();
+                if (tag !== 'LABEL') return;
+            }
+
+            // Pre-click activation for checkbox / radio
+            const tag = (this.tagName || '').toUpperCase();
+            const type = (this.getAttribute('type') || this.type || '').toLowerCase();
+            const isCheckable = tag === 'INPUT' && (type === 'checkbox' || type === 'radio');
+
+            let oldChecked = false;
+            let radioStates = null;
+
+            if (isCheckable) {
+                oldChecked = !!this.checked;
+                if (type === 'radio') {
+                    const name = this.getAttribute('name') || this.name || '';
+                    if (name) {
+                        radioStates = [];
+                        const doc = this.ownerDocument || globalThis.document;
+                        if (doc && doc.querySelectorAll) {
+                            const radios = doc.querySelectorAll('input[type="radio"]');
+                            for (let i = 0; i < radios.length; i++) {
+                                const r = radios[i];
+                                if ((r.getAttribute('name') || r.name || '') === name && r.form === this.form) {
+                                    radioStates.push([r, !!r.checked]);
+                                    if (r !== this) {
+                                        r.checked = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    this.checked = true;
+                } else {
+                    // Checkbox toggle
+                    this.checked = !oldChecked;
+                }
+            }
+
+            // 3. click event
+            const clickEv = new MouseEvent('click', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                view: globalThis,
+                detail: 0,
+                button: 0,
+                buttons: 0,
+            });
+            const notCancelled = this.dispatchEvent(clickEv);
+
+            if (!notCancelled || clickEv.defaultPrevented) {
+                // Revert state if click was cancelled
+                if (radioStates) {
+                    for (let i = 0; i < radioStates.length; i++) {
+                        radioStates[i][0].checked = radioStates[i][1];
+                    }
+                } else if (isCheckable) {
+                    this.checked = oldChecked;
+                }
+                return;
+            }
+
+            // 4. If checkable and checked state changed: emit input and change
+            if (isCheckable && this.checked !== oldChecked) {
+                const inputEv = _markActivationTrusted(new Event('input', { bubbles: true, composed: true }));
+                try { this.dispatchEvent(inputEv); } catch (_) {}
+
+                const changeEv = _markActivationTrusted(new Event('change', { bubbles: true }));
+                try { this.dispatchEvent(changeEv); } catch (_) {}
+                return;
+            }
+
+            // 5. Submit button click -> form.requestSubmit / form.submit
+            const submitBtn = _isSubmitButton(this) ? this : (this.closest ? this.closest('button, input[type="submit"], input[type="image"]') : null);
+            if (submitBtn && _isSubmitButton(submitBtn)) {
+                const form = submitBtn.form;
+                if (form) {
+                    try {
+                        if (typeof form.requestSubmit === 'function') {
+                            form.requestSubmit(submitBtn);
+                        } else if (typeof form.submit === 'function') {
+                            form.submit(submitBtn);
+                        }
+                    } catch (_) {}
+                    return;
+                }
+            }
+
+            // 6. Anchor link click -> navigation
+            const link = tag === 'A' ? this : (this.closest ? this.closest('a[href]') : null);
+            if (link) {
+                const href = link.getAttribute('href');
+                if (href && !href.startsWith('javascript:')) {
+                    if (globalThis.location && typeof globalThis.location.assign === 'function') {
+                        globalThis.location.assign(href);
+                    } else if (globalThis.location) {
+                        globalThis.location.href = href;
+                    } else {
+                        let targetUrl = href;
+                        try {
+                            targetUrl = new URL(href, 'about:blank').href;
+                        } catch (_) {}
+                        globalThis.__pendingNavigation = {
+                            url: targetUrl,
+                            method: 'GET',
+                            body: null,
+                            kind: 'assign'
+                        };
+                        try { ops.op_set_pending_nav(); } catch (_) {}
+                    }
+                    return;
+                }
+            }
+        }
         focus() { this.dispatchEvent(new Event("focus")); }
         blur() { this.dispatchEvent(new Event("blur")); }
         checkVisibility() { return true; }
@@ -1089,48 +1230,122 @@
     HTMLImageElement.prototype.decode = function() { return Promise.resolve(); };
     class HTMLInputElement extends HTMLElement {}
     class HTMLFormElement extends HTMLElement {
-        submit() {
-            const action = this.action || (globalThis.location ? globalThis.location.href : '');
-            const method = (this.method || 'GET').toUpperCase();
+        requestSubmit(submitter) {
+            if (submitter !== undefined && submitter !== null) {
+                if (!_isSubmitButton(submitter)) {
+                    throw new TypeError(
+                        "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
+                    );
+                }
+                if (submitter.form !== this) {
+                    throw new (globalThis.DOMException || Error)(
+                        "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
+                        "NotFoundError"
+                    );
+                }
+            }
+            const submitEv = new Event("submit", { bubbles: true, cancelable: true });
+            if (typeof this.onsubmit === 'function') {
+                try {
+                    const ret = this.onsubmit.call(this, submitEv);
+                    if (ret === false) submitEv.preventDefault();
+                } catch(_) {}
+            } else if (this.getAttribute && this.getAttribute("onsubmit")) {
+                const code = this.getAttribute("onsubmit");
+                try {
+                    const fn = new Function("event", code);
+                    const ret = fn.call(this, submitEv);
+                    if (ret === false) submitEv.preventDefault();
+                } catch(_) {}
+            }
+            const dispatched = this.dispatchEvent(submitEv);
+            if (!dispatched || submitEv.defaultPrevented) return;
+            this.submit(submitter);
+        }
 
-            // Serialize form data
-            const params = new URLSearchParams();
-            const inputs = this.querySelectorAll('input, textarea, select');
-            for (let i = 0; i < inputs.length; i++) {
-                const el = inputs[i];
-                const name = el.name;
-                if (!name || el.disabled) continue;
+        submit(submitter) {
+            const action = this.getAttribute("action") || (globalThis.location ? globalThis.location.href : "");
+            const method = (this.getAttribute("method") || this.method || "GET").toUpperCase();
 
-                const type = (el.type || '').toLowerCase();
-                if (type === 'submit' || type === 'button' || type === 'image') continue;
-                if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+            const pairs = [];
+            const enc = (s) => encodeURIComponent(s).replace(/%20/g, "+");
+            const controls = this.querySelectorAll("input, select, textarea, button");
 
-                params.append(name, el.value || '');
+            for (let i = 0; i < controls.length; i++) {
+                const el = controls[i];
+                const tag = (el.tagName || "").toLowerCase();
+                const name = el.getAttribute("name") || el.name;
+                if (!name || el.disabled || el.hasAttribute("disabled")) continue;
+
+                const type = (el.getAttribute("type") || el.type || "").toLowerCase();
+
+                if (tag === "button" || type === "submit" || type === "image") {
+                    if (submitter && el !== submitter) continue;
+                    if (!submitter) continue; // default submit: omit submit button
+                } else if (type === "reset" || type === "button" || type === "file") {
+                    continue;
+                } else if (type === "checkbox" || type === "radio") {
+                    if (!el.checked) continue;
+                }
+
+                if (tag === "select") {
+                    const opts = el.options || el.getElementsByTagName("option");
+                    const multiple = el.multiple || el.hasAttribute("multiple");
+                    let anySelected = false;
+                    for (let j = 0; j < opts.length; j++) {
+                        const opt = opts[j];
+                        if (opt.disabled || opt.hasAttribute("disabled")) continue;
+                        if (opt.selected || opt.hasAttribute("selected")) {
+                            anySelected = true;
+                            pairs.push(enc(name) + "=" + enc(opt.value));
+                            if (!multiple) break;
+                        }
+                    }
+                    if (!anySelected && !multiple && opts.length > 0) {
+                        for (let j = 0; j < opts.length; j++) {
+                            const opt = opts[j];
+                            if (!opt.disabled && !opt.hasAttribute("disabled")) {
+                                pairs.push(enc(name) + "=" + enc(opt.value));
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                const val = el.value !== undefined ? el.value : (el.getAttribute("value") || "");
+                pairs.push(enc(name) + "=" + enc(val));
             }
 
             let finalUrl = action;
             let finalBody = null;
+            const encoded = pairs.join("&");
 
-            if (method === 'GET') {
-                const url = new URL(action, globalThis.location ? globalThis.location.href : 'about:blank');
-                params.forEach((v, k) => url.searchParams.append(k, v));
-                finalUrl = url.href;
+            const baseUrl = globalThis.location ? globalThis.location.href : "about:blank";
+            try {
+                finalUrl = new URL(action, baseUrl).href;
+            } catch (_) {
+                finalUrl = action;
+            }
+
+            if (method === "GET") {
+                if (encoded) {
+                    const sep = finalUrl.includes("?") ? "&" : "?";
+                    finalUrl += sep + encoded;
+                }
             } else {
-                finalBody = params.toString();
+                finalBody = encoded;
             }
 
             globalThis.__pendingNavigation = {
                 url: finalUrl,
                 method: method,
                 body: finalBody,
-                kind: 'assign'
+                kind: "assign"
             };
             // Signal the Rust event loop to short-circuit run_until_idle —
             // see crates/js_runtime/src/extensions/nav_ext.rs.
             try { ops.op_set_pending_nav(); } catch (_) {}
-        }
-        requestSubmit(submitter) {
-            this.submit();
         }
     }
 
@@ -1237,6 +1452,34 @@
     class HTMLButtonElement extends HTMLElement {}
     class HTMLSelectElement extends HTMLElement {}
     class HTMLTextAreaElement extends HTMLElement {}
+
+    _reflectStr(HTMLTextAreaElement.prototype, 'name');
+    _reflectStr(HTMLTextAreaElement.prototype, 'placeholder');
+    _reflectBool(HTMLTextAreaElement.prototype, 'disabled');
+    _reflectBool(HTMLTextAreaElement.prototype, 'readOnly', 'readonly');
+    _reflectBool(HTMLTextAreaElement.prototype, 'required');
+    Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
+        get() {
+            const attr = this.getAttribute('value');
+            if (attr !== null) return attr;
+            return this.textContent || '';
+        },
+        set(v) {
+            this.setAttribute('value', String(v));
+        },
+        enumerable: true,
+        configurable: true,
+    });
+
+    _reflectStr(HTMLSelectElement.prototype, 'name');
+    _reflectStr(HTMLSelectElement.prototype, 'value');
+    _reflectBool(HTMLSelectElement.prototype, 'disabled');
+    _reflectBool(HTMLSelectElement.prototype, 'required');
+
+    _reflectStr(HTMLButtonElement.prototype, 'name');
+    _reflectStr(HTMLButtonElement.prototype, 'value');
+    _reflectStr(HTMLButtonElement.prototype, 'type', 'type', 'submit');
+    _reflectBool(HTMLButtonElement.prototype, 'disabled');
     class HTMLCanvasElement extends HTMLElement {}
     Object.defineProperty(HTMLCanvasElement.prototype, "width", {
         get() {
@@ -1289,6 +1532,83 @@
     class HTMLTemplateElement extends HTMLElement {}
     class HTMLPreElement extends HTMLElement {}
     class HTMLQuoteElement extends HTMLElement {}
+
+    // Form controls and reflection
+    const _defFormProp = (proto) => {
+        Object.defineProperty(proto, "form", {
+            get() { return _getControlForm(this); },
+            enumerable: true, configurable: true,
+        });
+    };
+    _defFormProp(HTMLElement.prototype);
+    _defFormProp(HTMLInputElement.prototype);
+    _defFormProp(HTMLButtonElement.prototype);
+    _defFormProp(HTMLSelectElement.prototype);
+    _defFormProp(HTMLTextAreaElement.prototype);
+
+    _reflectStr(HTMLAnchorElement.prototype, "href");
+    _reflectStr(HTMLAnchorElement.prototype, "target");
+
+    _reflectStr(HTMLButtonElement.prototype, "type", "type", "submit");
+    _reflectStr(HTMLButtonElement.prototype, "name");
+    _reflectStr(HTMLButtonElement.prototype, "value");
+    _reflectBool(HTMLButtonElement.prototype, "disabled");
+
+    _reflectStr(HTMLSelectElement.prototype, "name");
+    _reflectBool(HTMLSelectElement.prototype, "disabled");
+    _reflectBool(HTMLSelectElement.prototype, "multiple");
+    Object.defineProperty(HTMLSelectElement.prototype, "options", {
+        get() { return this.getElementsByTagName("option"); },
+        enumerable: true, configurable: true,
+    });
+    Object.defineProperty(HTMLSelectElement.prototype, "value", {
+        get() {
+            const opts = this.options;
+            for (let i = 0; i < opts.length; i++) {
+                if (opts[i].selected || opts[i].hasAttribute("selected")) {
+                    return opts[i].value;
+                }
+            }
+            if (opts.length > 0 && !this.multiple) {
+                return opts[0].value;
+            }
+            return "";
+        },
+        set(v) {
+            const opts = this.options;
+            for (let i = 0; i < opts.length; i++) {
+                opts[i].selected = (opts[i].value === v);
+            }
+        },
+        enumerable: true, configurable: true,
+    });
+
+    Object.defineProperty(HTMLOptionElement.prototype, "value", {
+        get() {
+            const attr = this.getAttribute("value");
+            return attr !== null ? attr : (this.textContent || "");
+        },
+        set(v) { this.setAttribute("value", String(v)); },
+        enumerable: true, configurable: true,
+    });
+    _reflectBool(HTMLOptionElement.prototype, "selected");
+    _reflectBool(HTMLOptionElement.prototype, "disabled");
+
+    _reflectStr(HTMLTextAreaElement.prototype, "name");
+    _reflectBool(HTMLTextAreaElement.prototype, "disabled");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "value", {
+        get() {
+            if (this._value !== undefined) return this._value;
+            const attr = this.getAttribute("value");
+            if (attr !== null) return attr;
+            return this.textContent || "";
+        },
+        set(v) {
+            this._value = String(v);
+            this.setAttribute("value", String(v));
+        },
+        enumerable: true, configurable: true,
+    });
 
     // Tag → specific HTML*Element prototype map. Anything not listed falls
     // back to HTMLElement.prototype.

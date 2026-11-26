@@ -11,6 +11,24 @@ pub struct CookieJar {
     cookies: HashMap<String, HashMap<String, Cookie>>,
 }
 
+/// Exportable / importable cookie structure for MCP and storage state persistence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieInfo {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    #[serde(default = "default_same_site")]
+    pub same_site: String,
+    pub expires: Option<i64>,
+}
+
+fn default_same_site() -> String {
+    "Lax".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Cookie {
     name: String,
@@ -172,6 +190,66 @@ impl CookieJar {
         self.cookies
             .retain(|stored, _| !domain_matches(stored, &target));
         before - self.cookies.len()
+    }
+
+    /// Return all active, non-expired cookies across all domains.
+    pub fn get_all_cookies(&self) -> Vec<CookieInfo> {
+        let now = unix_now().max(0) as u64;
+        let mut result = Vec::new();
+        for (domain, map) in &self.cookies {
+            for cookie in map.values() {
+                if cookie.expires.is_some_and(|exp| exp <= now) {
+                    continue;
+                }
+                result.push(CookieInfo {
+                    name: cookie.name.clone(),
+                    value: cookie.value.clone(),
+                    domain: cookie.domain.clone().unwrap_or_else(|| domain.clone()),
+                    path: cookie.path.clone(),
+                    secure: cookie.secure,
+                    http_only: cookie.http_only,
+                    same_site: "Lax".to_string(),
+                    expires: cookie.expires.map(|e| e as i64),
+                });
+            }
+        }
+        result
+    }
+
+    /// Set an individual cookie from a `CookieInfo` struct.
+    pub fn set_cookie_info(&mut self, info: CookieInfo) {
+        let store_domain = info.domain.trim_start_matches('.').to_lowercase();
+        let cookie = Cookie {
+            name: info.name.clone(),
+            value: info.value,
+            path: if info.path.is_empty() {
+                "/".to_string()
+            } else {
+                info.path
+            },
+            domain: Some(store_domain.clone()),
+            secure: info.secure,
+            http_only: info.http_only,
+            expires: info
+                .expires
+                .and_then(|e| if e > 0 { Some(e as u64) } else { None }),
+        };
+        self.cookies
+            .entry(store_domain)
+            .or_default()
+            .insert(info.name, cookie);
+    }
+
+    /// Bulk set cookies from a vector of `CookieInfo`.
+    pub fn set_cookies_from_vec(&mut self, cookies: Vec<CookieInfo>) {
+        for cookie in cookies {
+            self.set_cookie_info(cookie);
+        }
+    }
+
+    /// Clear all cookies from the jar.
+    pub fn clear_all(&mut self) {
+        self.cookies.clear();
     }
 }
 
