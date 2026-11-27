@@ -242,9 +242,10 @@ pub async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<Str
             ""
         };
         let decoded = decode_data_url_html(html_part);
-        let new_page = Page::from_html_with_url(&decoded, url, Some(state.stealth_profile.clone()))
-            .await
-            .map_err(|e| format!("Failed to create page from data HTML: {e}"))?;
+        let new_page =
+            Page::from_html_with_url(&decoded, "about:blank", Some(state.stealth_profile.clone()))
+                .await
+                .map_err(|e| format!("Failed to create page from data HTML: {e}"))?;
         state.page = Some(new_page);
     } else {
         let new_page = Page::navigate(url, state.stealth_profile.clone(), 30)
@@ -255,8 +256,12 @@ pub async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<Str
 
     let page = state.page.as_mut().unwrap();
     let title = page.title();
-    let current_url = page.url().to_string();
-    Ok(format!("Navigated to {current_url} — \"{title}\""))
+    let display_url = if url.starts_with("data:text/html") {
+        url
+    } else {
+        page.url()
+    };
+    Ok(format!("Navigated to {display_url} — \"{title}\""))
 }
 
 pub fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, String> {

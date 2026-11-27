@@ -217,6 +217,11 @@ pub fn create_runtime_with_signals(
     // property descriptors across every WebIDL interface). Real Chrome on
     // a desktop has 4 GB+ available per renderer; we mirror that.
     //
+    static INIT_V8_FLAGS: std::sync::Once = std::sync::Once::new();
+    INIT_V8_FLAGS.call_once(|| {
+        deno_core::v8::V8::set_flags_from_string("--stack-size=8192");
+    });
+
     let (heap_initial, heap_max) = heap_limits();
     let create_params = deno_core::v8::CreateParams::default().heap_limits(heap_initial, heap_max);
 
