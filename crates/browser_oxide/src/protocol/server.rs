@@ -12,6 +12,13 @@ use std::rc::Rc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Stack size for the dedicated CDP server thread.
+///
+/// V8/deno teardown walks the module graph recursively; on deep SPA pages a
+/// client disconnect used to abort the process with a stack overflow on the
+/// default 2 MiB stack. 64 MiB is virtual memory and only committed as used.
+const CDP_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
+
 /// A running CDP server. Stops when dropped.
 pub struct CdpServer {
     port: u16,
@@ -31,47 +38,51 @@ impl CdpServer {
         let shutdown_clone = shutdown.clone();
         let (port_tx, port_rx) = std::sync::mpsc::channel();
 
-        let thread = std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
-                    return;
-                }
-            };
-            let local = tokio::task::LocalSet::new();
+        let thread = std::thread::Builder::new()
+            .name("cdp-server".to_string())
+            .stack_size(CDP_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
+                        return;
+                    }
+                };
+                let local = tokio::task::LocalSet::new();
 
-            local.block_on(&rt, async move {
-                let page =
-                    match crate::Page::from_html(&html, None::<crate::stealth::StealthProfile>)
-                        .await
-                    {
-                        Ok(p) => p,
+                local.block_on(&rt, async move {
+                    let page =
+                        match crate::Page::from_html(&html, None::<crate::stealth::StealthProfile>)
+                            .await
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::error!("CdpServer: failed to create page: {}", e);
+                                port_tx.send(0).ok();
+                                return;
+                            }
+                        };
+                    let page = Rc::new(RefCell::new(page));
+
+                    let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
+                        Ok(l) => l,
                         Err(e) => {
-                            tracing::error!("CdpServer: failed to create page: {}", e);
+                            tracing::error!("CdpServer: failed to bind CDP port: {}", e);
                             port_tx.send(0).ok();
                             return;
                         }
                     };
-                let page = Rc::new(RefCell::new(page));
+                    let actual_port = listener.local_addr().unwrap().port();
+                    port_tx.send(actual_port).ok();
 
-                let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!("CdpServer: failed to bind CDP port: {}", e);
-                        port_tx.send(0).ok();
-                        return;
-                    }
-                };
-                let actual_port = listener.local_addr().unwrap().port();
-                port_tx.send(actual_port).ok();
-
-                accept_loop(listener, page, None, shutdown_clone).await;
-            });
-        });
+                    accept_loop(listener, page, None, shutdown_clone).await;
+                });
+            })
+            .expect("failed to spawn CDP server thread");
 
         let actual_port = port_rx.recv().map_err(|e| {
             Box::new(std::io::Error::other(format!(
@@ -104,71 +115,75 @@ impl CdpServer {
         let shutdown_clone = shutdown.clone();
         let (port_tx, port_rx) = std::sync::mpsc::channel();
 
-        let thread = std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
-                    return;
-                }
-            };
-            let local = tokio::task::LocalSet::new();
-
-            local.block_on(&rt, async move {
-                let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
-                let profile = crate::stealth::chrome_148_linux();
-                // Test raw HTTP first to diagnose connection issues
-                let client = match crate::net::HttpClient::shared(&profile) {
-                    Ok(c) => c,
+        let thread = std::thread::Builder::new()
+            .name("cdp-server".to_string())
+            .stack_size(CDP_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
                     Err(e) => {
-                        tracing::error!("CdpServer: failed to create HTTP client: {}", e);
-                        port_tx.send(0).ok();
+                        tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
                         return;
                     }
                 };
-                crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
-                let page = match client.get(&url).await {
-                    Ok(resp) => {
-                        let html = resp.text();
-                        match crate::Page::with_profile(&html, &url, profile).await {
-                            Ok(p) => p,
-                            Err(e) => {
-                                tracing::error!(
-                                    "CdpServer: failed to create page for {}: {}",
-                                    url,
-                                    e
-                                );
-                                port_tx.send(0).ok();
-                                return;
+                let local = tokio::task::LocalSet::new();
+
+                local.block_on(&rt, async move {
+                    let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
+                    let profile = crate::stealth::chrome_148_linux();
+                    // Test raw HTTP first to diagnose connection issues
+                    let client = match crate::net::HttpClient::shared(&profile) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::error!("CdpServer: failed to create HTTP client: {}", e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
+                    let page = match client.get(&url).await {
+                        Ok(resp) => {
+                            let html = resp.text();
+                            match crate::Page::with_profile(&html, &url, profile).await {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    tracing::error!(
+                                        "CdpServer: failed to create page for {}: {}",
+                                        url,
+                                        e
+                                    );
+                                    port_tx.send(0).ok();
+                                    return;
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!("CdpServer: HTTP request failed for {}: {}", url, e);
-                        port_tx.send(0).ok();
-                        return;
-                    }
-                };
-                let page = Rc::new(RefCell::new(page));
-                let http_client = Some(Rc::new(client));
+                        Err(e) => {
+                            tracing::error!("CdpServer: HTTP request failed for {}: {}", url, e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    let page = Rc::new(RefCell::new(page));
+                    let http_client = Some(Rc::new(client));
 
-                let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!("CdpServer: failed to bind CDP port: {}", e);
-                        port_tx.send(0).ok();
-                        return;
-                    }
-                };
-                let actual_port = listener.local_addr().unwrap().port();
-                port_tx.send(actual_port).ok();
+                    let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tracing::error!("CdpServer: failed to bind CDP port: {}", e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    let actual_port = listener.local_addr().unwrap().port();
+                    port_tx.send(actual_port).ok();
 
-                accept_loop(listener, page, http_client, shutdown_clone).await;
-            });
-        });
+                    accept_loop(listener, page, http_client, shutdown_clone).await;
+                });
+            })
+            .expect("failed to spawn CDP server thread");
 
         let actual_port = port_rx.recv().map_err(|e| {
             Box::new(std::io::Error::other(format!(
@@ -201,62 +216,66 @@ impl CdpServer {
         let shutdown_clone = shutdown.clone();
         let (port_tx, port_rx) = std::sync::mpsc::channel();
 
-        let thread = std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
-                    return;
-                }
-            };
-            let local = tokio::task::LocalSet::new();
-
-            local.block_on(&rt, async move {
-                let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
-                let profile = crate::stealth::chrome_148_linux();
-                let client = match crate::net::HttpClient::shared(&profile) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::error!("CdpServer: failed to create HTTP client: {}", e);
-                        port_tx.send(0).ok();
-                        return;
-                    }
-                };
-                crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
-
-                let page = match crate::Page::from_html(
-                    "<html><body></body></html>",
-                    None::<crate::stealth::StealthProfile>,
-                )
-                .await
+        let thread = std::thread::Builder::new()
+            .name("cdp-server".to_string())
+            .stack_size(CDP_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
                 {
-                    Ok(p) => p,
+                    Ok(rt) => rt,
                     Err(e) => {
-                        tracing::error!("CdpServer: failed to create empty page: {}", e);
-                        port_tx.send(0).ok();
+                        tracing::error!("CdpServer: failed to build tokio runtime: {}", e);
                         return;
                     }
                 };
-                let page = Rc::new(RefCell::new(page));
-                let http_client = Some(Rc::new(client));
+                let local = tokio::task::LocalSet::new();
 
-                let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!("CdpServer: failed to bind CDP port: {}", e);
-                        port_tx.send(0).ok();
-                        return;
-                    }
-                };
-                let actual_port = listener.local_addr().unwrap().port();
-                port_tx.send(actual_port).ok();
+                local.block_on(&rt, async move {
+                    let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
+                    let profile = crate::stealth::chrome_148_linux();
+                    let client = match crate::net::HttpClient::shared(&profile) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::error!("CdpServer: failed to create HTTP client: {}", e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
 
-                accept_loop(listener, page, http_client, shutdown_clone).await;
-            });
-        });
+                    let page = match crate::Page::from_html(
+                        "<html><body></body></html>",
+                        None::<crate::stealth::StealthProfile>,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::error!("CdpServer: failed to create empty page: {}", e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    let page = Rc::new(RefCell::new(page));
+                    let http_client = Some(Rc::new(client));
+
+                    let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tracing::error!("CdpServer: failed to bind CDP port: {}", e);
+                            port_tx.send(0).ok();
+                            return;
+                        }
+                    };
+                    let actual_port = listener.local_addr().unwrap().port();
+                    port_tx.send(actual_port).ok();
+
+                    accept_loop(listener, page, http_client, shutdown_clone).await;
+                });
+            })
+            .expect("failed to spawn CDP server thread");
 
         let actual_port = port_rx.recv().map_err(|e| {
             Box::new(std::io::Error::other(format!(
@@ -350,6 +369,11 @@ async fn handle_connection(
     page: Rc<RefCell<crate::Page>>,
     http_client: Option<Rc<crate::net::HttpClient>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    static CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let conn_id = CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var("RUSTIUM_CDP_TRACE").is_ok() {
+        eprintln!("[cdp] c{conn_id} opened");
+    }
     // Peek enough bytes to check for WebSocket upgrade header
     let mut buf = [0u8; 512];
     let n = stream.peek(&mut buf).await?;
@@ -504,11 +528,45 @@ async fn handle_connection(
                 }
 
                 // Send the response first
+                if std::env::var("RUSTIUM_CDP_TRACE").is_ok() {
+                    eprintln!(
+                        "[cdp] c{conn_id} -> {}",
+                        response.chars().take(120).collect::<String>()
+                    );
+                }
+                // Puppeteer fills its initial target map from the events of
+                // `Target.setDiscoverTargets` / `Target.setAutoAttach` *before*
+                // those calls resolve, then waits for every discovered target to
+                // be attached. Sending the reply first left the map empty and
+                // made a second CDP client see zero pages, so flush those
+                // events ahead of the reply.
+                let events_first = matches!(
+                    req.method.as_str(),
+                    "Target.setDiscoverTargets" | "Target.setAutoAttach"
+                );
+                if events_first {
+                    for event in events.drain(..) {
+                        let ev_str = to_json(&event);
+                        if std::env::var("RUSTIUM_CDP_TRACE").is_ok() {
+                            eprintln!(
+                                "[cdp] c{conn_id} -> {}",
+                                ev_str.chars().take(120).collect::<String>()
+                            );
+                        }
+                        ws_stream.send(Message::Text(ev_str.into())).await?;
+                    }
+                }
                 ws_stream.send(Message::Text(response.into())).await?;
 
                 // Then send events (matches standard CDP async event model)
                 for event in events {
                     let ev_str = to_json(&event);
+                    if std::env::var("RUSTIUM_CDP_TRACE").is_ok() {
+                        eprintln!(
+                            "[cdp] c{conn_id} -> {}",
+                            ev_str.chars().take(120).collect::<String>()
+                        );
+                    }
                     ws_stream.send(Message::Text(ev_str.into())).await?;
                 }
             }
