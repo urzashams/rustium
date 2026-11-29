@@ -67,11 +67,15 @@ pub const DEFAULT_HEAP_MAX_MB: usize = 4096;
 /// Default initial V8 heap reservation, in MiB. Overridable via
 /// `BROWSER_OXIDE_HEAP_INITIAL_MB`.
 ///
-/// Not 256 MB: that caused early-growth GC pauses on fingerprint-heavy sites,
-/// where a heavy probe allocates well past 256 MB in a single pass and V8 spent
-/// time compacting old space before growing the heap. 1 GB skips those early
-/// compactions.
-pub const DEFAULT_HEAP_INITIAL_MB: usize = 1024;
+/// This is a *reservation*, and V8 commits pages against it eagerly, so it
+/// dominates the engine's resident set: measured on the same navigation,
+/// 1024 MB -> 204 MB RSS, 512 MB -> 197 MB, 256 MB -> 173 MB, with no
+/// measurable difference in navigation or widget time. 320 MB keeps a margin
+/// over the ~40 MB a real page's heap actually reaches (and over the heavier
+/// fingerprint probes, which allocate in bursts) while staying in the cheap
+/// part of the curve. The ceiling is unchanged (4 GB), so a page that needs
+/// more still grows into it — it just does not pay for it up front.
+pub const DEFAULT_HEAP_INITIAL_MB: usize = 320;
 
 /// Resolve `(initial, max)` V8 heap limits in bytes.
 ///
@@ -181,7 +185,6 @@ pub fn create_runtime_with_signals(
     if let Some(url) = options.base_url {
         state = state.with_base_url(url);
     }
-    state.update_cached_rules();
 
     // P2 — ES-module loader for document `<script type="module">`. Resolves
     // relative specifiers + fetches the import graph through the shared HTTP
@@ -315,38 +318,87 @@ pub fn create_runtime_with_signals(
         runtime.op_state().borrow_mut().put(realm_store);
     }
 
+    // Cross-origin iframe materialization (iframe_bootstrap.js) is opt-in: it
+    // fetches each framed document and runs its scripts in a child realm, which
+    // is costly during navigation and still incomplete. BROWSER_OXIDE_DEBUG_IFRAME=1
+    // also collects a trace in `globalThis.__iflog`.
+    // Cross-origin iframe materialization is ON by default: a frame must own a
+    // real document for any widget that lives in one (reCAPTCHA v3's anchor is
+    // the canonical case). Set BROWSER_OXIDE_CROSS_ORIGIN_IFRAMES=0 to opt out.
+    let mut flags = String::from("globalThis.__bo_cross_origin_iframes = true;");
+    if std::env::var("BROWSER_OXIDE_CROSS_ORIGIN_IFRAMES").as_deref() == Ok("0") {
+        flags = String::from("globalThis.__bo_cross_origin_iframes = false;");
+    }
+    if std::env::var("BROWSER_OXIDE_DEBUG_IFRAME").as_deref() == Ok("1") {
+        flags.push_str("globalThis.__bo_iframe_debug = true;");
+    }
+    let _ = runtime.execute_script("<anonymous>", flags);
+
+    // The engine's internal JS is compiled in by default. When
+    // BROWSER_OXIDE_JS_DIR points at `crates/browser_oxide/src/js_runtime/js`,
+    // the files are read from disk at runtime, so changing the engine's own JS
+    // costs ZERO rebuild. Development aid only — a normal run always uses the
+    // compiled-in copy.
+    let cleanup_js = bootstrap_src(
+        "cleanup_bootstrap.js",
+        include_str!("js/cleanup_bootstrap.js"),
+    );
+
     // Execute bootstrap JS only if NOT starting from snapshot
     if options.startup_snapshot.is_none() {
-        const BOOTSTRAP_JS: &str = concat!(
-            include_str!("js/console_bootstrap.js"),
-            "\n",
-            include_str!("js/stealth_bootstrap.js"),
-            "\n",
-            include_str!("js/interfaces_bootstrap.js"),
-            "\n",
-            include_str!("js/shared_apis_bootstrap.js"),
-            "\n",
-            include_str!("js/instances_bootstrap.js"),
-            "\n",
-            include_str!("js/fetch_bootstrap.js"),
-            "\n",
-            include_str!("js/timer_bootstrap.js"),
-            "\n",
-            include_str!("js/dom_bootstrap.js"),
-            "\n",
-            include_str!("js/event_bootstrap.js"),
-            "\n",
-            include_str!("js/canvas_bootstrap.js"),
-            "\n",
-            include_str!("js/window_bootstrap.js"),
-            "\n",
-            include_str!("js/streams_bootstrap.js"),
-            "\n",
-            include_str!("js/structured_clone.js"),
-        );
+        let bootstrap_js = [
+            (
+                "console_bootstrap.js",
+                include_str!("js/console_bootstrap.js") as &'static str,
+            ),
+            (
+                "stealth_bootstrap.js",
+                include_str!("js/stealth_bootstrap.js"),
+            ),
+            (
+                "interfaces_bootstrap.js",
+                include_str!("js/interfaces_bootstrap.js"),
+            ),
+            (
+                "shared_apis_bootstrap.js",
+                include_str!("js/shared_apis_bootstrap.js"),
+            ),
+            (
+                "instances_bootstrap.js",
+                include_str!("js/instances_bootstrap.js"),
+            ),
+            ("fetch_bootstrap.js", include_str!("js/fetch_bootstrap.js")),
+            ("timer_bootstrap.js", include_str!("js/timer_bootstrap.js")),
+            ("dom_bootstrap.js", include_str!("js/dom_bootstrap.js")),
+            ("event_bootstrap.js", include_str!("js/event_bootstrap.js")),
+            (
+                "canvas_bootstrap.js",
+                include_str!("js/canvas_bootstrap.js"),
+            ),
+            (
+                "window_bootstrap.js",
+                include_str!("js/window_bootstrap.js"),
+            ),
+            (
+                "iframe_bootstrap.js",
+                include_str!("js/iframe_bootstrap.js"),
+            ),
+            (
+                "streams_bootstrap.js",
+                include_str!("js/streams_bootstrap.js"),
+            ),
+            (
+                "structured_clone.js",
+                include_str!("js/structured_clone.js"),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, builtin)| bootstrap_src(name, builtin))
+        .collect::<Vec<_>>()
+        .join("\n");
 
         runtime
-            .execute_script("<anonymous>", BOOTSTRAP_JS)
+            .execute_script("<anonymous>", bootstrap_js)
             .expect("bootstrap failed");
     }
 
@@ -355,7 +407,7 @@ pub fn create_runtime_with_signals(
     // Error.stack does not reference internal bootstrap scripts.
     // Always run cleanup to hide internals, even when restoring from snapshot.
     runtime
-        .execute_script("<anonymous>", include_str!("js/cleanup_bootstrap.js"))
+        .execute_script("<anonymous>", cleanup_js)
         .expect("cleanup failed");
 
     // Capture Symbol.for('__browser_oxide_native__') from the JS global registry
@@ -422,6 +474,7 @@ pub fn create_runtime_with_signals(
     // `at h (<init_script_0>:51:34)`, leaking the script index — which
     // real Chrome would not show. Both index and the `init_script` tag
     // are now scrubbed.
+    //
     for code in options.init_scripts.iter() {
         if let Err(e) = runtime.execute_script("<anonymous>", code.clone()) {
             tracing::warn!(error = %e, "init script failed");
@@ -550,7 +603,13 @@ pub fn create_worker_runtime(
         .expect("worker: structured_clone bootstrap failed");
 
     runtime
-        .execute_script("<anonymous>", include_str!("js/worker_bootstrap.js"))
+        .execute_script(
+            "<anonymous>",
+            bootstrap_src(
+                "worker_bootstrap.js",
+                include_str!("js/worker_bootstrap.js"),
+            ),
+        )
         .expect("worker: worker bootstrap failed");
 
     // canvas_bootstrap installs CanvasRenderingContext2D and the real
@@ -567,4 +626,17 @@ pub fn create_worker_runtime(
         .expect("worker: cleanup bootstrap failed");
 
     runtime
+}
+
+fn bootstrap_src(name: &'static str, builtin: &'static str) -> String {
+    if let Ok(dir) = std::env::var("BROWSER_OXIDE_JS_DIR") {
+        let path = std::path::Path::new(&dir).join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(s) => return s,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "BROWSER_OXIDE_JS_DIR: falling back to compiled-in JS");
+            }
+        }
+    }
+    builtin.to_string()
 }

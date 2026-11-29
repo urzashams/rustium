@@ -24,6 +24,7 @@ pub struct LayoutEngine {
     viewport: Viewport,
     dirty: bool,
     root_taffy: Option<taffy::NodeId>,
+    use_inline_styles: bool,
 }
 
 impl LayoutEngine {
@@ -34,7 +35,14 @@ impl LayoutEngine {
             viewport,
             dirty: true,
             root_taffy: None,
+            use_inline_styles: true,
         }
+    }
+
+    /// Skip style parsing for geometry queries in the unrendered browser.
+    pub fn set_inline_styles_enabled(&mut self, enabled: bool) {
+        self.use_inline_styles = enabled;
+        self.mark_dirty();
     }
 
     /// Mark layout as dirty (needs recomputation).
@@ -44,6 +52,12 @@ impl LayoutEngine {
 
     /// Compute layout for the entire DOM tree.
     pub fn compute(&mut self, dom: &Dom) {
+        self.compute_with_styles(dom, &HashMap::new());
+    }
+
+    /// Compute layout using pre-resolved styles for the supplied nodes.
+    /// Nodes absent from the map retain the existing inline-style behavior.
+    pub fn compute_with_styles(&mut self, dom: &Dom, styles: &HashMap<NodeId, ComputedStyle>) {
         // Clear previous tree
         self.tree = TaffyTree::new();
         self.dom_to_taffy.clear();
@@ -56,7 +70,7 @@ impl LayoutEngine {
         };
 
         // Build taffy tree from DOM
-        let root = self.build_node(dom, NodeId::DOCUMENT, &ctx);
+        let root = self.build_node(dom, NodeId::DOCUMENT, &ctx, styles);
         self.root_taffy = root;
 
         // Run layout
@@ -143,6 +157,7 @@ impl LayoutEngine {
         dom: &Dom,
         root: NodeId,
         ctx: &ResolveContext,
+        styles: &HashMap<NodeId, ComputedStyle>,
     ) -> Option<taffy::NodeId> {
         enum Work {
             Visit(NodeId),
@@ -174,7 +189,7 @@ impl LayoutEngine {
                     }
                 }
                 Work::Finish(node_id) => {
-                    self.finish_node(dom, node_id, ctx);
+                    self.finish_node(dom, node_id, ctx, styles);
                 }
             }
         }
@@ -184,7 +199,13 @@ impl LayoutEngine {
     /// Build the taffy node for `node_id` using already-built children
     /// recorded in `self.dom_to_taffy` (set by prior Finish calls in
     /// post-order). Returns nothing — the result lives in `dom_to_taffy`.
-    fn finish_node(&mut self, dom: &Dom, node_id: NodeId, ctx: &ResolveContext) {
+    fn finish_node(
+        &mut self,
+        dom: &Dom,
+        node_id: NodeId,
+        ctx: &ResolveContext,
+        styles: &HashMap<NodeId, ComputedStyle>,
+    ) {
         let node = match dom.get(node_id) {
             Some(n) => n,
             None => return,
@@ -215,13 +236,14 @@ impl LayoutEngine {
                 }
             }
             NodeData::Element(elem) => {
-                let computed = ComputedStyle::resolve(&HashMap::new(), None);
-                let inline_style = self.parse_inline_style(elem);
-                let computed = if !inline_style.is_empty() {
-                    ComputedStyle::resolve(&inline_style, None)
-                } else {
-                    computed
-                };
+                let computed = styles.get(&node_id).cloned().unwrap_or_else(|| {
+                    let declarations = if self.use_inline_styles {
+                        self.parse_inline_style(elem)
+                    } else {
+                        HashMap::new()
+                    };
+                    ComputedStyle::resolve(&declarations, None)
+                });
                 if let Some(CssValue::Display(Display::None)) = computed.get(&PropertyId::Display) {
                     return;
                 }
@@ -416,6 +438,33 @@ mod tests {
         assert!(!engine.dirty);
         engine.mark_dirty();
         assert!(engine.dirty);
+    }
+
+    #[test]
+    fn precomputed_styles_control_layout() {
+        let dom = make_dom_with_styled_div("width: 100px");
+        let html = dom.child_elements(NodeId::DOCUMENT)[0];
+        let body = dom.child_elements(html)[0];
+        let div = dom.child_elements(body)[0];
+        let mut engine = LayoutEngine::new(Viewport::new(800.0, 600.0));
+        let declarations = engine.parse_inline_style(dom.get(div).unwrap().as_element().unwrap());
+        let (parsed, _) = crate::css_parser::parse_declaration_list("width: 240px; height: 25px; border-left-width: 0px; border-right-width: 0px; border-top-width: 0px; border-bottom-width: 0px");
+        let mut values = declarations;
+        for declaration in parsed {
+            for property in crate::css_values::parse_property(
+                declaration.name,
+                &declaration.value,
+                declaration.important,
+            )
+            .unwrap()
+            {
+                values.insert(property.property, property.value);
+            }
+        }
+        let styles = HashMap::from([(div, ComputedStyle::resolve(&values, None))]);
+        engine.compute_with_styles(&dom, &styles);
+        assert_eq!(engine.get_offset_width(&dom, div), 240.0);
+        assert_eq!(engine.get_offset_height(&dom, div), 25.0);
     }
 
     #[test]

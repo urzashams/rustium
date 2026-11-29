@@ -6,12 +6,16 @@ Cursor, etc.) working in this repo. For human contributors, see
 
 ## Build & test
 
+**Use `blaze`, never bare `cargo`, on this project.** `blaze` wraps cargo with
+the shared `sccache` compiler cache and safe job limits, so repeated builds are
+fast. Only use plain `cargo` commands if `blaze` cannot express what you need.
+
 ```bash
-cargo build --workspace
-cargo test --workspace -- --test-threads=1            # V8 isolates are per-thread
-cargo clippy --all-targets --workspace -- -D warnings # GATING: warnings = errors
-cargo fmt --all -- --check
-cargo doc --no-deps --workspace
+blaze build --workspace
+blaze test --workspace                              # single-threaded by default
+blaze clippy --all-targets --workspace -- -D warnings # GATING: warnings = errors
+blaze fmt --all -- --check
+blaze doc --no-deps --workspace
 ```
 
 **Lint policy is strict.** CI builds, clippy, and rustdoc all run with

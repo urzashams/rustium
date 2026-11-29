@@ -24,8 +24,17 @@ pub fn reset_sync_fetch_count() {
     SYNC_FETCH_COUNT.with(|c| c.set(0));
 }
 
+/// Chrome's default resource-timing buffer size. The engine used to keep every
+/// entry forever, so a long-lived session on a resource-heavy page grew with
+/// each request; capping matches the platform default (and what
+/// `performance.getEntriesByType('resource')` is allowed to return).
+const RESOURCE_TIMING_MAX: usize = 250;
+
 pub fn record_resource_timing(state: &mut OpState, timings: crate::net::TimingStats) {
     if let Some(dom_state) = state.try_borrow_mut::<DomState>() {
+        if dom_state.resource_timings.len() >= RESOURCE_TIMING_MAX {
+            dom_state.resource_timings.remove(0);
+        }
         dom_state.resource_timings.push(timings);
     }
 }

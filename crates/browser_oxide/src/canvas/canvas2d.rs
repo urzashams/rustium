@@ -1193,6 +1193,30 @@ impl Canvas2D {
         buf
     }
 
+    /// Encode the current pixels as PNG with a fast compression preset.
+    ///
+    /// `to_png_bytes` uses adaptive Paeth filtering to keep the canvas
+    /// fingerprint byte-stable; that is costly for large screenshots. This
+    /// variant trades compression ratio for speed and is only used by the
+    /// document screenshot path.
+    pub fn to_png_bytes_fast(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut buf, self.width, self.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            encoder.set_filter(png::FilterType::Sub);
+            encoder.set_adaptive_filter(png::AdaptiveFilterType::NonAdaptive);
+            let mut writer = encoder.write_header().expect("PNG header write failed");
+            let unpremultiplied = self.get_image_data(0, 0, self.width, self.height);
+            writer
+                .write_image_data(&unpremultiplied)
+                .expect("PNG data write failed");
+        }
+        buf
+    }
+
     /// Check if any pixels have been drawn (non-transparent).
     pub fn has_content(&self) -> bool {
         self.pixels.chunks(4).any(|px| px[3] > 0)

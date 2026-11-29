@@ -36,7 +36,10 @@
             if (arg instanceof Error) {
                 const nm = _safeOwn(arg, "name");
                 const msg = _safeOwn(arg, "message");
-                const stk = _safeOwn(arg, "stack");
+                let stk = _safeOwn(arg, "stack");
+                if (stk === undefined) {
+                    try { stk = arg.stack; } catch (_) {}
+                }
                 return `[Error:${ctor}] ${nm}: ${msg}` +
                     (stk !== undefined ? `\n${stk}` : "");
             }

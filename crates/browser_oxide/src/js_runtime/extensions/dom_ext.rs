@@ -40,6 +40,39 @@ pub fn op_dom_document_node() -> i32 {
     NodeId::DOCUMENT.to_raw() as i32
 }
 
+/// Parse `html` as a NEW document in the shared arena and return its document
+/// node id.
+///
+/// A framed document is a second `Document` root in the same `Dom`, not a
+/// second arena: node ids stay globally unique, so every existing node op,
+/// `_nodeCache` and the listener registry keep working with no realm routing.
+#[op2(fast)]
+#[smi]
+pub fn op_dom_parse_document(
+    state: &mut OpState,
+    #[string] html: &str,
+    #[string] base_url: &str,
+) -> i32 {
+    let state = state.borrow_mut::<DomState>();
+    let frag = crate::html_parser::parse_html(html);
+    let doc = state.dom.create_document();
+    // Move the parsed tree under the new document root. `merge_subtree`
+    // clones node data (elements, attributes, text) in document order.
+    for child in frag.children(NodeId::DOCUMENT) {
+        let new_child = state.dom.merge_subtree(&frag, child);
+        state.dom.append_child(doc, new_child);
+    }
+    let base = if base_url.is_empty() {
+        None
+    } else {
+        url::Url::parse(base_url).ok()
+    };
+    state
+        .doc_meta
+        .insert(doc.to_raw(), crate::js_runtime::state::DocMeta::new(base));
+    doc.to_raw() as i32
+}
+
 #[op2]
 #[string]
 pub fn op_dom_get_tag_name(state: &mut OpState, #[smi] node_id: i32) -> String {
@@ -765,8 +798,11 @@ pub fn op_dom_get_all_computed_styles(
     state: &mut OpState,
     #[smi] node_id: i32,
 ) -> HashMap<String, String> {
+    if crate::stylesheet_collector::stylesheets_deferred() {
+        return HashMap::new();
+    }
     let state = state.borrow_mut::<DomState>();
-    if state.cached_rules.is_empty() && !state.stylesheets.is_empty() {
+    if !state.style_rules_initialized && !state.stylesheets.is_empty() {
         state.update_cached_rules();
     }
     let id = NodeId::from_raw(node_id as u32);
@@ -834,8 +870,11 @@ pub fn op_dom_get_computed_style(
     #[smi] node_id: i32,
     #[string] property: &str,
 ) -> String {
+    if crate::stylesheet_collector::stylesheets_deferred() {
+        return crate::js_runtime::extensions::layout_ext::css_default(property);
+    }
     let state = state.borrow_mut::<DomState>();
-    if state.cached_rules.is_empty() && !state.stylesheets.is_empty() {
+    if !state.style_rules_initialized && !state.stylesheets.is_empty() {
         state.update_cached_rules();
     }
     let id = NodeId::from_raw(node_id as u32);
@@ -1461,6 +1500,7 @@ deno_core::extension!(
         op_dom_storage_remove,
         op_dom_storage_clear,
         op_dom_storage_keys,
+        op_dom_parse_document,
         op_create_child_realm,
         op_set_child_realm_prop,
         op_eval_in_child_realm,

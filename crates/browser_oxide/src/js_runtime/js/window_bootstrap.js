@@ -1,4 +1,10 @@
 ((globalThis) => {
+    // Engine diagnostics. These used to go to `console.log`, which both leaked
+    // engine internals into the page's console (any script reading or
+    // overriding `console` sees them — a stealth tell) and accumulated in the
+    // captured console buffer. Kept as a call site so they are easy to switch
+    // back on while debugging, but silent by default.
+    const _boDiag = () => {};
     const ops = Deno.core.ops;
     const _browser_oxide = {
         __documentReadyState: "loading",
@@ -1350,6 +1356,12 @@
         }
     }
 
+    globalThis.__bo_set_location = function(url) {
+        _parseLocationUrl(url);
+        if (_browser_oxide) _browser_oxide.__pendingNavigation = null;
+        try { globalThis.__pendingNavigation = null; } catch(_) {}
+    };
+
     // Pending-navigation signal — generic primitive used by the Rust driver
     // to loop through challenge flows. Any location.reload/assign/replace or
     // location.href = ... sets this; <meta http-equiv="refresh"> does too.
@@ -2417,15 +2429,20 @@
             // sees its queued messages before control returns to the
             // caller (deno_core's microtask drain across `execute_script`
             // boundaries isn't reliable for this).
-            for (const msg of q) _deliver(port, msg);
+            for (const msg of q) _deliver(port, msg.data, msg.ports);
         };
 
-        const _deliver = (port, data) => {
+        // `ports` carries the transfer list of `postMessage(data, [port…])`.
+        // HTML routes transferred ports to the RECEIVING side as
+        // `MessageEvent.ports`; dropping them silently breaks every widget
+        // that hands its control channel over this way (reCAPTCHA v3's anchor
+        // frame does exactly that, so the parent never got the channel).
+        const _deliver = (port, data, ports) => {
             if (_PortClosed.get(port)) return;
             if (!_PortEnabled.get(port)) {
                 let q = _PortQueue.get(port);
                 if (!q) { q = []; _PortQueue.set(port, q); }
-                q.push(data);
+                q.push({ data, ports: ports || [] });
                 return;
             }
             // Deliver as a MACROTASK, not synchronously. React 18's concurrent
@@ -2442,7 +2459,7 @@
             const _fire = () => {
                 if (_PortClosed.get(port)) return;
                 try {
-                    const ev = new MessageEvent('message', { data, bubbles: false, cancelable: false });
+                    const ev = new MessageEvent('message', { data, ports: ports || [], bubbles: false, cancelable: false });
                     // dispatchEvent fires both addEventListener handlers AND the
                     // on-property (deno_core's EventTarget auto-promotes
                     // `onmessage`). Calling the on-property explicitly too would
@@ -2450,7 +2467,12 @@
                     port.dispatchEvent(ev);
                 } catch (_e) {}
             };
-            const _sched = globalThis.__bgSetTimeout || globalThis.setTimeout;
+            // Plain setTimeout, NOT the unref'd `__bgSetTimeout`: a pending
+            // MessagePort message is real work the loop must not drop. With the
+            // unref'd timer, a widget waiting on a port reply could stall
+            // forever once the page went otherwise idle (reCAPTCHA's anchor
+            // does exactly that after the execute RPC).
+            const _sched = globalThis.setTimeout;
             try { _sched(_fire, 0); } catch (_e) { _fire(); }
         };
 
@@ -2466,13 +2488,22 @@
                 // Spec: setting onmessage implicitly enables dispatch.
                 if (this._onmessage) _enable(this);
             }
-            postMessage(data /*, transfer */) {
+            postMessage(data, transfer) {
                 if (_PortClosed.get(this)) return;
                 const paired = _PortPaired.get(this);
                 if (!paired) return;
                 const cloned = _clone(data);
+                // Spec: `postMessage(message, transfer)` transfers each listed
+                // port to the receiver. Both ends live in this isolate, so the
+                // ports are handed over by reference.
+                let ports = [];
+                if (Array.isArray(transfer)) {
+                    ports = transfer.filter((p) => p instanceof MessagePort);
+                } else if (transfer && Array.isArray(transfer.transfer)) {
+                    ports = transfer.transfer.filter((p) => p instanceof MessagePort);
+                }
                 // Delivery to the PAIRED port (spec semantics).
-                _deliver(paired, cloned);
+                _deliver(paired, cloned, ports);
             }
             start() { _enable(this); }
             close() {
@@ -3265,13 +3296,121 @@
             return Promise.reject(e);
         }
     });
-    // Stubs for sign/verify/encrypt/decrypt/generateKey/importKey/exportKey/deriveKey/deriveBits/wrapKey/unwrapKey.
-    // Real implementations are expensive; most callers only use digest(),
-    // so we expose the methods as native-shaped no-ops that reject.
+    // ── HMAC (importKey + sign + verify) ─────────────────────────────────
+    // The rest of Web Crypto is still stubbed, but HMAC is not optional:
+    // reCAPTCHA's widget imports a raw key with `crypto.subtle.importKey(...)`
+    // and signs its cross-frame handshake with it. With importKey rejecting,
+    // the handshake fails and `execute()` resolves with an error token instead
+    // of a real one.
+    const _HASHES = { 'SHA-1': 'SHA-1', 'SHA-256': 'SHA-256', 'SHA-384': 'SHA-384', 'SHA-512': 'SHA-512' };
+    const _hashName = (alg) => {
+        const h = (alg && (alg.hash || alg)) || 'SHA-256';
+        const n = (typeof h === 'string' ? h : h.name || 'SHA-256').toUpperCase();
+        return _HASHES[n] || 'SHA-256';
+    };
+    const _algName = (alg) => (typeof alg === 'string' ? alg : (alg && alg.name) || '').toUpperCase();
+    const _digestBytes = (algName, bytes) => {
+        const out = ops.op_crypto_digest(String(algName), bytes);
+        return new Uint8Array(out);
+    };
+    const _concat = (a, b) => {
+        const out = new Uint8Array(a.length + b.length);
+        out.set(a, 0);
+        out.set(b, a.length);
+        return out;
+    };
+    // HMAC is H((K ^ opad) || H((K ^ ipad) || msg)) — buildable on `digest`.
+    const _hmac = (hash, rawKey, msg) => {
+        const block = { 'SHA-1': 64, 'SHA-256': 64, 'SHA-384': 128, 'SHA-512': 128 }[hash] || 64;
+        let k = rawKey;
+        if (k.length > block) k = _digestBytes(hash, k);
+        const pad = new Uint8Array(block);
+        pad.set(k, 0);
+        const ipad = new Uint8Array(block);
+        const opad = new Uint8Array(block);
+        for (let i = 0; i < block; i++) {
+            ipad[i] = pad[i] ^ 0x36;
+            opad[i] = pad[i] ^ 0x5c;
+        }
+        const inner = _digestBytes(hash, _concat(ipad, msg));
+        return _digestBytes(hash, _concat(opad, inner));
+    };
+
+    const _mkCryptoKey = (type, algorithm, extractable, usages, raw) => {
+        const key = {
+            type,
+            algorithm,
+            extractable: !!extractable,
+            usages: usages || [],
+        };
+        // Raw key material stays off the object's enumerable surface, like a
+        // real CryptoKey (whose slots are internal).
+        Object.defineProperty(key, '_raw', { value: raw, enumerable: false, configurable: false, writable: false });
+        Object.defineProperty(key, Symbol.toStringTag, { value: 'CryptoKey', configurable: true });
+        return key;
+    };
+
+    _defProtoMethod(_SubtleProto, 'importKey', function importKey(format, keyData, algorithm, extractable, usages) {
+        try {
+            const fmt = String(format).toLowerCase();
+            if (fmt !== 'raw') {
+                return Promise.reject(new DOMException(`importKey: '${format}' format not supported`, 'NotSupportedError'));
+            }
+            const name = _algName(algorithm);
+            if (name !== 'HMAC') {
+                return Promise.reject(new DOMException(`importKey: '${name}' not supported`, 'NotSupportedError'));
+            }
+            const raw = _toBytes(keyData).slice();
+            return Promise.resolve(_mkCryptoKey(
+                'secret',
+                { name: 'HMAC', hash: { name: _hashName(algorithm) }, length: raw.length * 8 },
+                extractable,
+                usages,
+                raw,
+            ));
+        } catch (e) {
+            return Promise.reject(e);
+        }
+    });
+
+    _defProtoMethod(_SubtleProto, 'sign', function sign(algorithm, key, data) {
+        try {
+            if (!key || key.type !== 'secret') {
+                return Promise.reject(new TypeError('sign: key is not a secret CryptoKey'));
+            }
+            const raw = key._raw;
+            if (!raw) return Promise.reject(new TypeError('sign: key is not extractable'));
+            const hash = _hashName(algorithm && (algorithm.hash || algorithm.name) ? algorithm : key.algorithm);
+            const mac = _hmac(hash, new Uint8Array(raw), _toBytes(data));
+            return Promise.resolve(mac.buffer.slice(mac.byteOffset, mac.byteOffset + mac.byteLength));
+        } catch (e) {
+            return Promise.reject(e);
+        }
+    });
+
+    _defProtoMethod(_SubtleProto, 'verify', function verify(algorithm, key, signature, data) {
+        try {
+            if (!key || key.type !== 'secret') {
+                return Promise.reject(new TypeError('verify: key is not a secret CryptoKey'));
+            }
+            const raw = key._raw;
+            const hash = _hashName(algorithm && (algorithm.hash || algorithm.name) ? algorithm : key.algorithm);
+            const mac = _hmac(hash, new Uint8Array(raw), _toBytes(data));
+            const sig = _toBytes(signature);
+            if (sig.length !== mac.length) return Promise.resolve(false);
+            let diff = 0;
+            for (let i = 0; i < mac.length; i++) diff |= mac[i] ^ sig[i];
+            return Promise.resolve(diff === 0);
+        } catch (e) {
+            return Promise.reject(e);
+        }
+    });
+
+    // Remaining Web Crypto surface stays native-shaped and rejects.
     const _subtleNotImplemented = (name) => function (...args) {
         return Promise.reject(new DOMException(`${name} not implemented`, "NotSupportedError"));
     };
-    for (const m of ['sign','verify','encrypt','decrypt','generateKey','importKey','exportKey','deriveKey','deriveBits','wrapKey','unwrapKey']) {
+    for (const m of ['encrypt','decrypt','generateKey','exportKey','deriveKey','deriveBits','wrapKey','unwrapKey']) {
         _defProtoMethod(_SubtleProto, m, _subtleNotImplemented(m));
     }
 
@@ -3800,7 +3939,7 @@
         static LOADING = 3;
         static DONE = 4;
         open(method, url, async = true, user, password) {
-            console.log(`[XHR] open ${method} ${url}`);
+            _boDiag(`[XHR] open ${method} ${url}`);
             this._method = String(method || "GET").toUpperCase();
             let urlStr = String(url || "");
             if (urlStr && !urlStr.startsWith('http') && !urlStr.startsWith('data:') && !urlStr.startsWith('blob:')) {
@@ -3836,7 +3975,7 @@
         }
         overrideMimeType(mime) { this._overrideMime = String(mime); }
         send(body) {
-            console.log(`[XHR] send ${this._method} ${this._url}`);
+            _boDiag(`[XHR] send ${this._method} ${this._url}`);
             const xhr = this;
             if (xhr._aborted) return;
             const fireEvent = (type) => {
@@ -4097,18 +4236,37 @@
     _defProtoGetter(_HistoryProto, 'state', () => _historyStack[_historyIndex]?.state || null);
     _defProtoGetter(_HistoryProto, 'scrollRestoration', () => "auto");
     _defProtoMethod(_HistoryProto, 'pushState', function pushState(state, title, url) {
+        if (url !== undefined && url !== null && url !== "") {
+            _parseLocationUrl(String(url));
+        }
         _historyStack.splice(_historyIndex + 1);
-        _historyStack.push({ state, title, url: url || "" });
+        _historyStack.push({ state, title, url: _locationData.href });
         _historyIndex = _historyStack.length - 1;
     });
     _defProtoMethod(_HistoryProto, 'replaceState', function replaceState(state, title, url) {
-        _historyStack[_historyIndex] = { state, title, url: url || "" };
+        if (url !== undefined && url !== null && url !== "") {
+            _parseLocationUrl(String(url));
+        }
+        _historyStack[_historyIndex] = { state, title, url: _locationData.href };
     });
-    _defProtoMethod(_HistoryProto, 'back', function back() { if (_historyIndex > 0) _historyIndex--; });
-    _defProtoMethod(_HistoryProto, 'forward', function forward() { if (_historyIndex < _historyStack.length - 1) _historyIndex++; });
+    _defProtoMethod(_HistoryProto, 'back', function back() {
+        if (_historyIndex > 0) {
+            _historyIndex--;
+            if (_historyStack[_historyIndex]?.url) _parseLocationUrl(_historyStack[_historyIndex].url);
+        }
+    });
+    _defProtoMethod(_HistoryProto, 'forward', function forward() {
+        if (_historyIndex < _historyStack.length - 1) {
+            _historyIndex++;
+            if (_historyStack[_historyIndex]?.url) _parseLocationUrl(_historyStack[_historyIndex].url);
+        }
+    });
     _defProtoMethod(_HistoryProto, 'go', function go(delta) {
         const idx = _historyIndex + (delta || 0);
-        if (idx >= 0 && idx < _historyStack.length) _historyIndex = idx;
+        if (idx >= 0 && idx < _historyStack.length) {
+            _historyIndex = idx;
+            if (_historyStack[_historyIndex]?.url) _parseLocationUrl(_historyStack[_historyIndex].url);
+        }
     });
     Object.defineProperty(_HistoryProto, Symbol.toStringTag, { value: "History", configurable: true });
     globalThis.history = Object.create(_HistoryProto);
@@ -4343,23 +4501,64 @@
         _maskFunction(globalThis.close, "close");
 
         globalThis.postMessage = ({
-        postMessage(message, targetOrigin, transfer) {
+        postMessage(message, options, transfer) {
+            // Resolve the overloads exactly like Chrome/WebIDL does:
+            //   postMessage(msg, targetOrigin, transfer)
+            //   postMessage(msg, options)  — options is a DICTIONARY, so any
+            //                               non-null object (including an
+            //                               Array) contributes only its
+            //                               `targetOrigin`/`transfer`
+            //                               properties; an array has neither,
+            //                               so everything falls back to the
+            //                               defaults. Passing the raw value
+            //                               into `origin` (the old behaviour)
+            //                               put an Array into MessageEvent.origin
+            //                               and broke reCAPTCHA v3, which
+            //                               calls postMessage(msg, [port]).
+            let targetOrigin = "/";
+            let xfer;
+            if (arguments.length >= 3) {
+                targetOrigin = options;
+                xfer = transfer;
+            } else if (options !== undefined && options !== null && typeof options === "object") {
+                if (options.targetOrigin !== undefined) targetOrigin = options.targetOrigin;
+                xfer = options.transfer;
+            } else if (options !== undefined) {
+                targetOrigin = options;
+            }
+
             // Use structuredClone if available to match browser behavior.
             // If not available (e.g. during very early bootstrap), fall back to reference.
             let cloned = message;
             try {
                 if (typeof globalThis.structuredClone === 'function') {
-                    cloned = globalThis.structuredClone(message, { transfer });
+                    cloned = globalThis.structuredClone(message, { transfer: xfer });
                 }
             } catch (e) {
                 // DataCloneError — propagate as-is (matches Chrome)
                 throw e;
             }
+
+            // `MessageEvent.origin` is ALWAYS the SENDER's origin, never the
+            // requested `targetOrigin`. `targetOrigin` only restricts
+            // delivery. Reporting the target here made cross-frame widgets
+            // drop every message: reCAPTCHA's parent frame validates
+            // `event.origin` against the framed origin before trusting a
+            // port it was handed.
+            const origin = (globalThis.location && globalThis.location.origin) || "";
+            void targetOrigin;
+            let ports = [];
+            if (Array.isArray(xfer)) {
+                try { ports = Array.from(xfer); } catch (_) { ports = []; }
+            }
+
             // Fire message event asynchronously
             Promise.resolve().then(() => {
                 const event = new MessageEvent("message", {
                     data: cloned,
-                    origin: targetOrigin || globalThis.location?.origin || "",
+                    origin: origin,
+                    ports: ports,
+                    source: globalThis,
                 });
                 globalThis.dispatchEvent(event);
             });

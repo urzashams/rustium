@@ -106,6 +106,25 @@ impl Dom {
         self.allocate(NodeData::ProcessingInstruction { target, data })
     }
 
+    /// Create an additional `Document` node in this arena.
+    ///
+    /// The engine keeps ONE arena per isolate; a framed document is simply a
+    /// second `Document` root inside it. That keeps every existing node op
+    /// (which takes a node id and resolves it in the arena) working unchanged
+    /// for frames — no per-document id packing, no second borrow path.
+    pub fn create_document(&mut self) -> NodeId {
+        self.allocate(NodeData::Document)
+    }
+
+    /// Find an element by ID, scoped to the subtree rooted at `root`.
+    pub fn get_element_by_id_in(&self, root: NodeId, id_value: &str) -> Option<NodeId> {
+        self.find_element(root, &|node| {
+            node.as_element()
+                .and_then(|e| e.attrs.iter().find(|a| a.name.local == "id"))
+                .is_some_and(|a| a.value == id_value)
+        })
+    }
+
     pub fn create_doctype(&mut self, name: String, public_id: String, system_id: String) -> NodeId {
         self.allocate(NodeData::DocumentType {
             name,
@@ -191,11 +210,22 @@ impl Dom {
         {
             return;
         }
+        // `insertBefore(x, x)` is a no-op per DOM spec. Without this guard the
+        // detach leaves `x.next_sibling` pointing at itself (a sibling cycle).
+        if child == reference {
+            return;
+        }
         if self.is_ancestor_or_self(child, parent) {
             eprintln!(
                 "[dom] cycle prevented in insert_before: child {:?} is parent {:?} or one of its ancestors — skipping",
                 child, parent
             );
+            return;
+        }
+        // `reference` must be a child of `parent`; otherwise wiring the links
+        // would splice sibling chains across two parents. The DOM spec raises
+        // NotFoundError here; we no-op like the other invalid cases.
+        if self.get(reference).and_then(|n| n.parent) != Some(parent) {
             return;
         }
         self.detach(child);
@@ -283,7 +313,19 @@ impl Dom {
     pub fn children(&self, parent: NodeId) -> Vec<NodeId> {
         let mut result = Vec::new();
         let mut current = self.get(parent).and_then(|n| n.first_child);
+        // Guard against a corrupted sibling chain (a `next_sibling` cycle):
+        // stop instead of looping forever. Legitimate documents never revisit
+        // a sibling, so the check is cheap and only matters after a bad edit.
+        let mut seen = std::collections::HashSet::new();
         while let Some(id) = current {
+            if !seen.insert(id) {
+                eprintln!(
+                    "[dom] sibling cycle detected in children({:?}); truncating at {} nodes",
+                    parent,
+                    seen.len()
+                );
+                break;
+            }
             result.push(id);
             current = self.get(id).and_then(|n| n.next_sibling);
         }
@@ -300,6 +342,9 @@ impl Dom {
 
     /// Get text content of a subtree.
     pub fn text_content(&self, id: NodeId) -> String {
+        if let Some(NodeData::Comment(text)) = self.get(id).map(|node| &node.data) {
+            return text.clone();
+        }
         let mut result = String::new();
         self.collect_text(id, &mut result);
         result
@@ -345,6 +390,15 @@ impl Dom {
 
     /// Set text content: remove all children, add a single text node.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        if let Some(node) = self.get_mut(id) {
+            match &mut node.data {
+                NodeData::Text(value) | NodeData::Comment(value) => {
+                    *value = text.to_string();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Remove all children
         let children: Vec<NodeId> = self.children(id);
         for child in children {
@@ -741,6 +795,52 @@ mod tests {
     }
 
     #[test]
+    fn insert_before_same_node_is_a_no_op() {
+        let mut dom = Dom::new();
+        let a = dom.create_element(QualName::new("a"), vec![]);
+        let b = dom.create_element(QualName::new("b"), vec![]);
+        dom.append_child(NodeId::DOCUMENT, a);
+        dom.append_child(NodeId::DOCUMENT, b);
+
+        dom.insert_before(NodeId::DOCUMENT, a, a);
+
+        assert_eq!(dom.children(NodeId::DOCUMENT), vec![a, b]);
+        assert_eq!(dom.get(a).unwrap().next_sibling, Some(b));
+    }
+
+    #[test]
+    fn insert_before_reference_outside_parent_is_ignored() {
+        let mut dom = Dom::new();
+        let parent = dom.create_element(QualName::new("div"), vec![]);
+        let other = dom.create_element(QualName::new("section"), vec![]);
+        let a = dom.create_element(QualName::new("a"), vec![]);
+        let c = dom.create_element(QualName::new("c"), vec![]);
+        dom.append_child(NodeId::DOCUMENT, parent);
+        dom.append_child(NodeId::DOCUMENT, other);
+        dom.append_child(parent, a);
+        dom.append_child(other, c);
+
+        dom.insert_before(parent, a, c);
+
+        assert_eq!(dom.children(parent), vec![a]);
+        assert_eq!(dom.children(other), vec![c]);
+    }
+
+    #[test]
+    fn children_stops_on_sibling_cycle() {
+        let mut dom = Dom::new();
+        let a = dom.create_element(QualName::new("a"), vec![]);
+        dom.append_child(NodeId::DOCUMENT, a);
+        // Corrupt the chain the way a bad splice would: a points at itself.
+        if let Some(node) = dom.get_mut(a) {
+            node.next_sibling = Some(a);
+        }
+
+        let children = dom.children(NodeId::DOCUMENT);
+        assert_eq!(children, vec![a]);
+    }
+
+    #[test]
     fn detach() {
         let mut dom = Dom::new();
         let a = dom.create_element(QualName::new("a"), vec![]);
@@ -1024,5 +1124,47 @@ mod tests {
         assert_eq!(dom.node_type(text), 3);
         let comment = dom.create_comment("c".to_string());
         assert_eq!(dom.node_type(comment), 8);
+    }
+}
+
+#[cfg(test)]
+mod frame_doc_tests {
+    use super::*;
+
+    #[test]
+    fn second_document_root_holds_a_parsed_tree() {
+        let mut dom = Dom::new();
+        let frag = crate::html_parser::parse_html(
+            "<html><head><title>t</title></head><body><div id=\"x\">hi</div></body></html>",
+        );
+        let frag_children = frag.children(NodeId::DOCUMENT);
+        assert!(
+            !frag_children.is_empty(),
+            "fragment document must have children"
+        );
+
+        let doc = dom.create_document();
+        assert_ne!(doc.to_raw(), NodeId::DOCUMENT.to_raw());
+        for child in frag_children {
+            let new_child = dom.merge_subtree(&frag, child);
+            dom.append_child(doc, new_child);
+        }
+        let kids = dom.children(doc);
+        assert!(!kids.is_empty(), "frame document must have children");
+        let html = kids[0];
+        assert_eq!(
+            dom.get(html)
+                .and_then(|n| n.as_element())
+                .map(|e| e.name.local.clone()),
+            Some("html".to_string())
+        );
+        assert!(
+            dom.get_element_by_id_in(doc, "x").is_some(),
+            "getElementById must find a node in a frame document"
+        );
+        assert!(
+            dom.get_element_by_id_in(NodeId::DOCUMENT, "x").is_none(),
+            "the main document must not see frame nodes"
+        );
     }
 }

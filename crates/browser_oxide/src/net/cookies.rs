@@ -47,10 +47,6 @@ struct Cookie {
     )]
     http_only: bool,
     /// Expiry as unix timestamp, None = session cookie
-    #[allow(
-        dead_code,
-        reason = "parsed cookie expires attribute retained for completeness; not yet read"
-    )]
     expires: Option<u64>,
 }
 
@@ -116,6 +112,7 @@ impl CookieJar {
         let request_domain = url.host_str()?.to_lowercase();
         let path = url.path();
         let is_secure = url.scheme() == "https";
+        let now = unix_now().max(0) as u64;
 
         let mut pairs = Vec::new();
 
@@ -127,6 +124,9 @@ impl CookieJar {
                 continue;
             }
             for cookie in cookies.values() {
+                if cookie.expires.is_some_and(|expires| expires <= now) {
+                    continue;
+                }
                 // Host-only cookies (no Domain= attribute parsed):
                 // only the exact request domain matches per RFC 6265.
                 if cookie.domain.is_none() && request_domain != *stored_domain {
@@ -135,7 +135,11 @@ impl CookieJar {
                 if cookie.secure && !is_secure {
                     continue;
                 }
-                if !path.starts_with(&cookie.path) {
+                if path != cookie.path
+                    && !(path.starts_with(&cookie.path)
+                        && (cookie.path.ends_with('/')
+                            || path.as_bytes().get(cookie.path.len()) == Some(&b'/')))
+                {
                     continue;
                 }
                 pairs.push(format!("{}={}", cookie.name, cookie.value));
@@ -218,6 +222,9 @@ impl CookieJar {
 
     /// Set an individual cookie from a `CookieInfo` struct.
     pub fn set_cookie_info(&mut self, info: CookieInfo) {
+        if info.name.is_empty() || info.name.len() + info.value.len() > 4096 {
+            return;
+        }
         let store_domain = info.domain.trim_start_matches('.').to_lowercase();
         let cookie = Cookie {
             name: info.name.clone(),
@@ -321,11 +328,15 @@ fn parse_set_cookie(header: &str, request_domain: &str, default_path: &str) -> O
     let name = name.trim().to_string();
     let value = value.trim().to_string();
 
-    if name.is_empty() {
+    // Browsers reject cookies whose name and value exceed 4096 bytes.
+    if name.is_empty() || name.len() + value.len() > 4096 {
         return None;
     }
 
-    let mut path = default_path.to_string();
+    let mut path = match default_path.rfind('/') {
+        Some(index) if index > 0 => default_path[..index].to_string(),
+        _ => "/".to_string(),
+    };
     let mut domain: Option<String> = None;
     let mut secure = false;
     let mut http_only = false;
@@ -347,7 +358,7 @@ fn parse_set_cookie(header: &str, request_domain: &str, default_path: &str) -> O
 
         match attr_name.as_str() {
             "path" => {
-                if let Some(v) = attr_value {
+                if let Some(v) = attr_value.filter(|v| v.starts_with('/')) {
                     path = v.to_string();
                 }
             }
@@ -412,6 +423,45 @@ fn parse_set_cookie(header: &str, request_domain: &str, default_path: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_oversized_cookie_without_replacing_existing_value() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let mut jar = CookieJar::new();
+        jar.set_cookies(&url, &["key=small; Path=/".to_string()]);
+        jar.set_cookies(&url, &[format!("key={}; Path=/", "x".repeat(4094))]);
+        assert_eq!(jar.cookies_for(&url).as_deref(), Some("key=small"));
+    }
+
+    #[test]
+    fn cookie_default_path_and_path_boundaries() {
+        let mut jar = CookieJar::new();
+        let url = Url::parse("https://example.com/account/login").unwrap();
+        jar.set_cookies(&url, &["session=value".to_string()]);
+        assert_eq!(jar.cookies_for(&url).as_deref(), Some("session=value"));
+        let sibling = Url::parse("https://example.com/account/settings").unwrap();
+        assert_eq!(jar.cookies_for(&sibling).as_deref(), Some("session=value"));
+        let unrelated = Url::parse("https://example.com/accounting").unwrap();
+        assert!(jar.cookies_for(&unrelated).is_none());
+    }
+
+    #[test]
+    fn expired_cookie_is_not_sent() {
+        let mut jar = CookieJar::new();
+        jar.set_cookie_info(CookieInfo {
+            name: "expired".into(),
+            value: "value".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            same_site: "Lax".into(),
+            expires: Some(1),
+        });
+        assert!(jar
+            .cookies_for(&Url::parse("https://example.com/").unwrap())
+            .is_none());
+    }
 
     #[test]
     fn set_and_get_cookie() {

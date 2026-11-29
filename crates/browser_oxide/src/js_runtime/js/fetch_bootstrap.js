@@ -342,13 +342,20 @@
         // Pass the page's origin as a pseudo header so the net layer can
         // compute sec-fetch-site (same-origin vs cross-site) and set Origin /
         // Referer correctly. Chrome's fetch API always carries these.
+        //
+        // A caller may supply it: code running in a framed document uses the
+        // parent's `fetch` closure (this function), whose `globalThis` is the
+        // TOP window, so deriving the origin here would stamp the parent's
+        // origin on the frame's requests. An explicit value wins.
         try {
-            const loc = globalThis.location;
-            if (loc && loc.origin && loc.origin !== "null") {
-                headers["x-browser-oxide-origin"] = loc.origin;
-            } else if (loc && loc.href && loc.href !== "about:blank") {
-                const u = new URL(loc.href);
-                headers["x-browser-oxide-origin"] = u.origin;
+            if (!headers["x-browser-oxide-origin"]) {
+                const loc = globalThis.location;
+                if (loc && loc.origin && loc.origin !== "null") {
+                    headers["x-browser-oxide-origin"] = loc.origin;
+                } else if (loc && loc.href && loc.href !== "about:blank") {
+                    const u = new URL(loc.href);
+                    headers["x-browser-oxide-origin"] = u.origin;
+                }
             }
         } catch {}
 

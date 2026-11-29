@@ -1663,7 +1663,18 @@ fn resolve_redirect(current_url: &str, location: &str) -> Result<String, NetErro
             "redirect resolve: {e} (base={current_url}, loc={location})"
         ))
     })?;
-    Ok(resolved.to_string())
+    let mut s = resolved.to_string();
+    // Some OAuth/auth services redirect back with %3F instead of ? in state/target redirects.
+    // Decode the first %3F to ? and subsequent %26 to & if no unencoded query exists.
+    if !s.contains('?') && s.contains("%3F") {
+        if let Some(idx) = s.find("%3F") {
+            let path = &s[..idx];
+            let query = &s[idx + 3..];
+            let fixed_query = query.replace("%26", "&").replace("%3D", "=");
+            s = format!("{}?{}", path, fixed_query);
+        }
+    }
+    Ok(s)
 }
 
 #[cfg(test)]

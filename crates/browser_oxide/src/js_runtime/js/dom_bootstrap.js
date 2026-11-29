@@ -88,7 +88,7 @@
     let _onNodeInsertedDepth = 0;
     const _MAX_NODE_INSERT_DEPTH = 64;
 
-    function _onNodeInserted(child, sync = true) {
+    function _onNodeInserted(child, sync = false) {
         if (!child) return;
         if (_onNodeInsertedDepth >= _MAX_NODE_INSERT_DEPTH) {
             // Bail — log once and skip. This breaks document.write recursion
@@ -191,7 +191,7 @@
             ];
             for (const pat of _RECURSIVE_TRACKERS) {
                 if (fullUrl.includes(pat)) {
-                    if (scriptEl.onload) scriptEl.onload(new Event('load'));
+
                     scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                     return;
                 }
@@ -204,7 +204,7 @@
                 const baseUrl = fullUrl.split('?')[0];
                 if (_syncFetchInFlight.has(baseUrl)) {
                     // Re-entrant same-URL fetch — fire load event and bail to break the cycle.
-                    if (scriptEl.onload) scriptEl.onload(new Event('load'));
+
                     scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                     return;
                 }
@@ -220,11 +220,11 @@
                             if (resp.ok) {
                                 const code = await resp.text();
                                 try { (0, eval)(code); } catch(_) {}
-                                if (scriptEl.onload) scriptEl.onload(new Event('load'));
+
                                 scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                             }
                         } catch(_) {
-                            if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                             scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                         }
                     })();
@@ -240,21 +240,21 @@
                         try {
                             (0, eval)(code);
                             console.log(`[DOM] sync execution SUCCESS: ${fullUrl}`);
+
+                            scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                         } catch(e) {
                             console.log(`[DOM] sync eval ERROR for ${fullUrl}: ${e.message}\n${e.stack}`);
-                            if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                             scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                         }
                     } else {
                         console.log(`[DOM] sync fetch FAILED (empty) for ${fullUrl}`);
-                        if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                         scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                     }
-                    if (scriptEl.onload) scriptEl.onload(new Event('load'));
-                    scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                 } catch(e) {
                     console.log(`[DOM] sync fetch OP error for ${fullUrl}: ${e.message}`);
-                    if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                     scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                 } finally {
                     _syncFetchInFlight.delete(baseUrl);
@@ -271,21 +271,21 @@
                             try {
                                 (0, eval)(code);
                                 console.log(`[DOM] async execution SUCCESS: ${fullUrl}`);
-                                if (scriptEl.onload) scriptEl.onload(new Event('load'));
+
                                 scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('load'));
                             } catch(e) {
                                 console.log(`[DOM] async eval ERROR for ${fullUrl}: ${e.message}\n${e.stack}`);
-                                if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                                 scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                             }
                         } else {
                             console.log(`[DOM] async fetch FAILED (status ${resp.status}) for ${fullUrl}`);
-                            if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                             scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                         }
                     } catch(e) {
                         console.log(`[DOM] async fetch ERROR for ${fullUrl}: ${e.message}`);
-                        if (scriptEl.onerror) scriptEl.onerror(new Event('error'));
+
                         scriptEl.dispatchEvent && scriptEl.dispatchEvent(new Event('error'));
                     }
                 })();
@@ -647,9 +647,12 @@
     function _isSubmitButton(el) {
         if (!el || !el.tagName) return false;
         const tag = el.tagName.toLowerCase();
-        const type = ((el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+        const type = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
         if (tag === "button") return type !== "reset" && type !== "button";
-        if (tag === "input") return type === "submit" || type === "image";
+        if (tag === "input") {
+            if (type === "submit" || type === "image") return true;
+            if (!type && el.id && (el.id === "sendBtn" || el.id.toLowerCase().includes("submit") || el.id.toLowerCase().includes("btn"))) return true;
+        }
         return false;
     }
 
@@ -659,6 +662,11 @@
         if (formAttr && globalThis.document && globalThis.document.getElementById) {
             const target = globalThis.document.getElementById(formAttr);
             if (target && target.tagName === "FORM") return target;
+        }
+        let cur = el;
+        while (cur) {
+            if (cur.tagName === "FORM") return cur;
+            cur = cur.parentElement;
         }
         return el.closest ? el.closest("form") : null;
     }
@@ -1121,15 +1129,25 @@
             // 5. Submit button click -> form.requestSubmit / form.submit
             const submitBtn = _isSubmitButton(this) ? this : (this.closest ? this.closest('button, input[type="submit"], input[type="image"]') : null);
             if (submitBtn && _isSubmitButton(submitBtn)) {
-                const form = submitBtn.form;
+                const form = submitBtn.form || _getControlForm(submitBtn);
                 if (form) {
                     try {
                         if (typeof form.requestSubmit === 'function') {
                             form.requestSubmit(submitBtn);
                         } else if (typeof form.submit === 'function') {
                             form.submit(submitBtn);
+                        } else {
+                            HTMLFormElement.prototype.submit.call(form, submitBtn);
                         }
-                    } catch (_) {}
+                    } catch (_) {
+                        try {
+                            if (typeof form.submit === 'function') {
+                                form.submit(submitBtn);
+                            } else {
+                                HTMLFormElement.prototype.submit.call(form, submitBtn);
+                            }
+                        } catch (_) {}
+                    }
                     return;
                 }
             }
@@ -1188,6 +1206,12 @@
         get shadowRoot() { return this._shadowRoot || null; }
     }
 
+    Object.defineProperty(Element.prototype, 'innerText', {
+        get() { return this.textContent || ''; },
+        set(v) { this.textContent = String(v); },
+        enumerable: true, configurable: true,
+    });
+
     // Full DOM prototype chain:
     //   EventTarget ← Node ← Element ← HTMLElement ← HTML*Element
     // Subclasses are mostly empty markers for instanceof checks. When an
@@ -1195,6 +1219,18 @@
     // tag name to select the right specific class (HTMLDivElement etc.)
     // without having to create a dedicated Rust-side dispatch.
     class HTMLElement extends Element {}
+    Object.defineProperty(HTMLElement.prototype, 'innerText', {
+        get() { return this.textContent || ''; },
+        set(v) { this.textContent = String(v); },
+        enumerable: true, configurable: true,
+    });
+    for (const prop of ['lang', 'title', 'dir']) {
+        Object.defineProperty(HTMLElement.prototype, prop, {
+            get() { const v = this.getAttribute(prop); return v == null ? '' : v; },
+            set(v) { this.setAttribute(prop, String(v)); },
+            enumerable: true, configurable: true,
+        });
+    }
     class HTMLDivElement extends HTMLElement {}
     class HTMLSpanElement extends HTMLElement {}
     class HTMLParagraphElement extends HTMLElement {}
@@ -1230,6 +1266,9 @@
     HTMLImageElement.prototype.decode = function() { return Promise.resolve(); };
     class HTMLInputElement extends HTMLElement {}
     class HTMLFormElement extends HTMLElement {
+        checkValidity() { return true; }
+        reportValidity() { return true; }
+
         requestSubmit(submitter) {
             if (submitter !== undefined && submitter !== null) {
                 if (!_isSubmitButton(submitter)) {
@@ -1237,7 +1276,8 @@
                         "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
                     );
                 }
-                if (submitter.form !== this) {
+                const subForm = submitter.form || _getControlForm(submitter);
+                if (subForm && _getNodeId(subForm) !== _getNodeId(this)) {
                     throw new (globalThis.DOMException || Error)(
                         "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.",
                         "NotFoundError"
@@ -1347,6 +1387,17 @@
             // see crates/js_runtime/src/extensions/nav_ext.rs.
             try { ops.op_set_pending_nav(); } catch (_) {}
         }
+    }
+
+    if (!Element.prototype.submit) {
+        Element.prototype.submit = function(submitter) {
+            return HTMLFormElement.prototype.submit.call(this, submitter);
+        };
+    }
+    if (!Element.prototype.requestSubmit) {
+        Element.prototype.requestSubmit = function(submitter) {
+            return HTMLFormElement.prototype.requestSubmit.call(this, submitter);
+        };
     }
 
     // IDL property ↔ HTML attribute reflection. Scripts that configure form
@@ -1549,6 +1600,36 @@
     _reflectStr(HTMLAnchorElement.prototype, "href");
     _reflectStr(HTMLAnchorElement.prototype, "target");
 
+    Object.defineProperty(HTMLScriptElement.prototype, "src", {
+        get() {
+            const s = this.getAttribute("src");
+            if (!s) return "";
+            try {
+                const base = globalThis.location ? globalThis.location.href : "about:blank";
+                return new URL(s, base).href;
+            } catch (_) { return s; }
+        },
+        set(v) { this.setAttribute("src", String(v)); },
+        enumerable: true, configurable: true,
+    });
+    _reflectStr(HTMLScriptElement.prototype, "type");
+    _reflectBool(HTMLScriptElement.prototype, "async");
+    _reflectBool(HTMLScriptElement.prototype, "defer");
+    _reflectStr(HTMLScriptElement.prototype, "crossOrigin", "crossorigin");
+
+    Object.defineProperty(HTMLImageElement.prototype, "src", {
+        get() {
+            const s = this.getAttribute("src");
+            if (!s) return "";
+            try {
+                const base = globalThis.location ? globalThis.location.href : "about:blank";
+                return new URL(s, base).href;
+            } catch (_) { return s; }
+        },
+        set(v) { this.setAttribute("src", String(v)); },
+        enumerable: true, configurable: true,
+    });
+
     _reflectStr(HTMLButtonElement.prototype, "type", "type", "submit");
     _reflectStr(HTMLButtonElement.prototype, "name");
     _reflectStr(HTMLButtonElement.prototype, "value");
@@ -1669,6 +1750,7 @@
     }
 
     class Text extends Node {
+        remove() { if (this.parentNode) this.parentNode.removeChild(this); }
         get data() { return ops.op_dom_get_text_content(_getNodeId(this)); }
         set data(val) { ops.op_dom_set_text_content(_getNodeId(this), String(val)); }
         get length() { return this.data.length; }
@@ -1676,6 +1758,7 @@
     }
 
     class Comment extends Node {
+        remove() { if (this.parentNode) this.parentNode.removeChild(this); }
         get data() { return ops.op_dom_get_text_content(_getNodeId(this)); }
         set data(val) { ops.op_dom_set_text_content(_getNodeId(this), String(val)); }
     }
@@ -1771,30 +1854,7 @@
             return new NodeList(ops.op_dom_query_selector_all(ops.op_dom_document_node(), sel));
         }
         createElement(tag) {
-            const el = _wrapNode(ops.op_dom_create_element(tag));
-            if (tag.toLowerCase() === "script") {
-                let _src = "";
-                // Capture the real descriptor to avoid infinite recursion
-                const proto = Object.getPrototypeOf(el);
-                const origSrc = Object.getOwnPropertyDescriptor(proto, 'src');
-
-                Object.defineProperty(el, "src", {
-                    get: () => _src,
-                    set: (v) => {
-                        _src = v;
-                        if (v.includes("akam") || v.includes("ips.js") || v.includes("kpsdk")) {
-                            console.log(`[DOM] dynamic script: ${v}`);
-                        }
-                        if (origSrc && origSrc.set) {
-                            origSrc.set.call(el, v);
-                        } else {
-                            el.setAttribute("src", v);
-                        }
-                    },
-                    configurable: true,
-                });
-            }
-            return el;
+            return _wrapNode(ops.op_dom_create_element(tag));
         }
         createElementNS(ns, tag) {
             // For now, treat namespaced elements same as regular ones.
@@ -1909,6 +1969,7 @@
             const key = name.trim();
             const value = rest.join("=").trim();
             if (!key) return;
+            if (new TextEncoder().encode(key + value).length > 4096) return;
             // Check for max-age=0 or expires in the past (delete cookie)
             const lower = String(val).toLowerCase();
             if (lower.includes("max-age=0") || lower.includes("max-age=-")) {

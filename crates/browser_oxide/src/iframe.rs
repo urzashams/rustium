@@ -33,8 +33,7 @@ impl ChildIframe {
     ) -> Result<Self, deno_core::error::AnyError> {
         let dom = crate::html_parser::parse_html(html);
         let scripts = crate::script_runner::find_scripts(&dom);
-        let stylesheet_entries = crate::stylesheet_collector::find_stylesheets(&dom);
-        let stylesheets = crate::stylesheet_collector::resolve_inline_only(&stylesheet_entries);
+        let stylesheets = crate::stylesheet_collector::navigation_inline_styles(&dom);
 
         let runtime = BrowserJsRuntime::with_options(
             dom,
@@ -123,43 +122,8 @@ impl ChildIframe {
 
         let dom = crate::html_parser::parse_html(&html);
         let scripts = crate::script_runner::find_scripts(&dom);
-        let stylesheet_entries = crate::stylesheet_collector::find_stylesheets(&dom);
-
-        // Fetch external stylesheets
-        let mut stylesheets = Vec::new();
-        for entry in &stylesheet_entries {
-            match entry {
-                crate::stylesheet_collector::StylesheetEntry::Inline(css) => {
-                    stylesheets.push(css.clone());
-                }
-                crate::stylesheet_collector::StylesheetEntry::External(href) => {
-                    let full_url = if href.starts_with("http") {
-                        href.clone()
-                    } else if href.starts_with('/') {
-                        if let Ok(base) = url::Url::parse(url) {
-                            format!(
-                                "{}://{}{}",
-                                base.scheme(),
-                                base.host_str().unwrap_or(""),
-                                href
-                            )
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    };
-                    if let Ok(resp) = client.get(&full_url).await {
-                        if resp.ok() {
-                            let text = resp.text();
-                            if !text.trim_start().starts_with("<!") {
-                                stylesheets.push(text);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let (stylesheets, _) =
+            crate::stylesheet_collector::navigation_styles(&dom, url, client).await;
 
         let mut options = BrowserRuntimeOptions {
             stylesheets,

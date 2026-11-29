@@ -169,8 +169,15 @@ const SENSOR_CHALLENGE_COSIGNAL: &[&str] = &[
 /// `captcha` as a challenge when a genuinely *interactive* widget is
 /// present.
 const INTERACTIVE_CAPTCHA_COSIGNAL: &[&str] = &[
+    // `api2/bframe` only exists for a VISUAL challenge.
     "api2/bframe",
-    "api2/anchor",
+    // An anchor frame alone is NOT evidence of a challenge: the invisible
+    // reCAPTCHA-v3 badge ships one on every page (`…&size=invisible`), and
+    // treating it as a challenge classified benign v3 pages as `edge-block`,
+    // which then burned the 90 s challenge poll on every navigation. Only the
+    // interactive checkbox variant (`size=normal`) counts.
+    "size=normal",
+    "size=compact",
     "hcaptcha.com",
     "cf-turnstile",
     "challenges.cloudflare.com/turnstile",

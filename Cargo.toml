@@ -50,6 +50,20 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Fast iteration profile: same optimisations that matter at runtime
+# (opt-level 3, no debug info) but without the two things that dominate
+# compile time — thin-LTO and single codegen unit. Use for probing and
+# day-to-day changes; use `--release` only for final measurements.
+#   blaze build --profile quick -p browser_oxide --example ...
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = false
+debug = false
+debug-assertions = false
+overflow-checks = false
+
 # cargo test --release uses this profile
 [profile.release.package."*"]
 opt-level = 3

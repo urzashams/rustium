@@ -109,6 +109,14 @@ impl Node {
         }
     }
 
+    /// Returns true if this is a document node.
+    ///
+    /// The arena can hold more than one `Document` (one per frame), so code
+    /// that needs "the document" must find it by walking up, not assume index 0.
+    pub fn is_document(&self) -> bool {
+        matches!(self.data, NodeData::Document)
+    }
+
     /// Returns true if this is an element node.
     pub fn is_element(&self) -> bool {
         matches!(self.data, NodeData::Element(_))

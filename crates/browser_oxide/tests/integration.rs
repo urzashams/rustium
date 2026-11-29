@@ -192,6 +192,7 @@ async fn cdp_session_runtime_evaluate() {
     .unwrap();
 
     let req = CdpRequest {
+        session_id: None,
         id: 1,
         method: "Runtime.evaluate".into(),
         params: serde_json::json!({"expression": "Math.pow(2, 10)"}),
@@ -214,6 +215,7 @@ async fn cdp_session_page_navigate_events() {
     .unwrap();
 
     let req = CdpRequest {
+        session_id: None,
         id: 2,
         method: "Page.navigate".into(),
         params: serde_json::json!({"url": "about:blank"}),
@@ -239,6 +241,7 @@ async fn cdp_session_dom_get_document() {
     .unwrap();
 
     let req = CdpRequest {
+        session_id: None,
         id: 3,
         method: "DOM.getDocument".into(),
         params: serde_json::json!({}),

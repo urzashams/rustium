@@ -118,9 +118,10 @@ impl CdpServer {
             let local = tokio::task::LocalSet::new();
 
             local.block_on(&rt, async move {
+                let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
                 let profile = crate::stealth::chrome_148_linux();
                 // Test raw HTTP first to diagnose connection issues
-                let client = match crate::net::HttpClient::new(&profile) {
+                let client = match crate::net::HttpClient::shared(&profile) {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::error!("CdpServer: failed to create HTTP client: {}", e);
@@ -128,6 +129,7 @@ impl CdpServer {
                         return;
                     }
                 };
+                crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
                 let page = match client.get(&url).await {
                     Ok(resp) => {
                         let html = resp.text();
@@ -213,8 +215,9 @@ impl CdpServer {
             let local = tokio::task::LocalSet::new();
 
             local.block_on(&rt, async move {
+                let _stylesheets = crate::stylesheet_collector::defer_stylesheets_for_thread();
                 let profile = crate::stealth::chrome_148_linux();
-                let client = match crate::net::HttpClient::new(&profile) {
+                let client = match crate::net::HttpClient::shared(&profile) {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::error!("CdpServer: failed to create HTTP client: {}", e);
@@ -222,6 +225,7 @@ impl CdpServer {
                         return;
                     }
                 };
+                crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
 
                 let page = match crate::Page::from_html(
                     "<html><body></body></html>",
@@ -386,7 +390,7 @@ async fn handle_connection(
                     }
                 };
 
-                let (response, events) = {
+                let (response, mut events) = {
                     let mut page_ref = page.borrow_mut();
                     let client_ref = http_client.as_deref();
                     session
@@ -398,35 +402,115 @@ async fn handle_connection(
                 // Uses reload_html to swap DOM in the existing V8 isolate —
                 // avoids the 17ms cost of creating a new isolate.
                 if let Some(url) = session.pending_navigate.take() {
-                    if let Some(client) = http_client.as_deref() {
-                        if let Ok(resp) = client.get(&url).await {
-                            let html = resp.text();
-                            let mut borrow = page.borrow_mut();
-                            // Same warm-reuse contract as `PagePool` (#33):
-                            // this session keeps ONE `Page` alive for its whole
-                            // lifetime, so without an explicit reset the
-                            // previous document's listeners, DOM registries and
-                            // window properties accumulate for as long as the
-                            // client stays connected — and its listeners misfire
-                            // on the new document, since node IDs restart.
-                            borrow.reset_for_reuse();
-                            borrow.reload_html(&html, &url);
-                            // Re-inject scripts registered via addScriptToEvaluateOnNewDocument
-                            for script in &session.scripts_on_new_document {
-                                let _ = borrow.evaluate(script);
-                            }
+                    let maybe_resp = if url.starts_with("data:text/html") {
+                        let html_part = if let Some(idx) = url.find(',') {
+                            &url[idx + 1..]
+                        } else {
+                            ""
+                        };
+                        Some((html_part.to_string(), url.clone()))
+                    } else if let Some(client) = http_client.as_deref() {
+                        crate::js_runtime::extensions::fetch_ext::set_fetch_client(client.clone());
+                        if let Ok(resp) = client.get_follow(&url, 10).await {
+                            let resp_url = resp.url.clone();
+                            Some((resp.text(), resp_url))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+
+                    if let Some((html, actual_url)) = maybe_resp {
+                        let mut borrow = page.borrow_mut();
+                        // Same warm-reuse contract as `PagePool` (#33):
+                        // this session keeps ONE `Page` alive for its whole
+                        // lifetime, so without an explicit reset the
+                        // previous document's listeners, DOM registries and
+                        // window properties accumulate for as long as the
+                        // client stays connected — and its listeners misfire
+                        // on the new document, since node IDs restart.
+                        borrow.reset_for_reuse();
+                        borrow
+                            .reload_html_async(&html, &actual_url, http_client.as_deref())
+                            .await;
+                        // Re-inject scripts registered via addScriptToEvaluateOnNewDocument
+                        for script in &session.scripts_on_new_document {
+                            let _ = borrow.evaluate(script);
+                        }
+                        let new_url = borrow.url().to_string();
+                        session.loader_counter += 1;
+                        let loader_id = format!("loader-{}", session.loader_counter);
+                        events.push(CdpEvent::with_session(
+                            "Page.frameNavigated",
+                            serde_json::json!({
+                                "frame": {
+                                    "id": session.frame_id,
+                                    "loaderId": loader_id,
+                                    "url": new_url,
+                                    "securityOrigin": new_url,
+                                    "mimeType": "text/html",
+                                }
+                            }),
+                            req.session_id.clone(),
+                        ));
+                        events.push(CdpEvent::with_session(
+                            "Page.domContentEventFired",
+                            serde_json::json!({ "timestamp": crate::protocol::session::timestamp() }),
+                            req.session_id.clone(),
+                        ));
+                        events.push(CdpEvent::with_session(
+                            "Page.loadEventFired",
+                            serde_json::json!({ "timestamp": crate::protocol::session::timestamp() }),
+                            req.session_id.clone(),
+                        ));
                     }
                 }
 
-                // Send events first (matches Chrome behavior)
-                for event in events {
-                    ws_stream
-                        .send(Message::Text(to_json(&event).into()))
-                        .await?;
+                // Handle synthetic navigation triggered from JS (e.g. form submit, location.assign)
+                {
+                    let mut borrow = page.borrow_mut();
+                    if let Ok(true) = borrow.settle_synthetic_navigation().await {
+                        for script in &session.scripts_on_new_document {
+                            let _ = borrow.evaluate(script);
+                        }
+                        let new_url = borrow.url().to_string();
+                        session.loader_counter += 1;
+                        let loader_id = format!("loader-{}", session.loader_counter);
+                        events.push(CdpEvent::with_session(
+                            "Page.frameNavigated",
+                            serde_json::json!({
+                                "frame": {
+                                    "id": session.frame_id,
+                                    "loaderId": loader_id,
+                                    "url": new_url,
+                                    "securityOrigin": new_url,
+                                    "mimeType": "text/html",
+                                }
+                            }),
+                            req.session_id.clone(),
+                        ));
+                        events.push(CdpEvent::with_session(
+                            "Page.domContentEventFired",
+                            serde_json::json!({ "timestamp": crate::protocol::session::timestamp() }),
+                            req.session_id.clone(),
+                        ));
+                        events.push(CdpEvent::with_session(
+                            "Page.loadEventFired",
+                            serde_json::json!({ "timestamp": crate::protocol::session::timestamp() }),
+                            req.session_id.clone(),
+                        ));
+                    }
                 }
-                // Then send the response
+
+                // Send the response first
                 ws_stream.send(Message::Text(response.into())).await?;
+
+                // Then send events (matches standard CDP async event model)
+                for event in events {
+                    let ev_str = to_json(&event);
+                    ws_stream.send(Message::Text(ev_str.into())).await?;
+                }
             }
             Message::Close(_) => break,
             _ => {}
@@ -444,8 +528,12 @@ fn fast_evaluate(text: &str, page: &Rc<RefCell<crate::Page>>) -> Option<String> 
     if !text.contains("Runtime.evaluate") {
         return None;
     }
-    // Must not have returnByValue or awaitPromise (use slow path for those)
-    if text.contains("returnByValue") || text.contains("awaitPromise") {
+    // Must not have returnByValue, awaitPromise, or sessionId (use normal path for those)
+    if text.contains("returnByValue") || text.contains("awaitPromise") || text.contains("sessionId")
+    {
+        return None;
+    }
+    if text.contains("location") || text.contains("submit") || text.contains("click") {
         return None;
     }
 
@@ -538,9 +626,9 @@ async fn handle_http(
 
     let body = match path {
         "/json/version" => serde_json::json!({
-            "Browser": "browser_oxide/0.1.0",
+            "Browser": "Rustium/0.1.0",
             "Protocol-Version": "1.3",
-            "User-Agent": "browser_oxide/0.1.0",
+            "User-Agent": "Rustium/0.1.0",
             "V8-Version": "12.x",
             "WebKit-Version": "0",
             "webSocketDebuggerUrl": ws_url,

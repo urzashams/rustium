@@ -571,8 +571,7 @@ impl Page {
     ) -> Result<Self, deno_core::error::AnyError> {
         let dom = crate::html_parser::parse_html(html);
         let scripts = script_runner::find_scripts(&dom);
-        let stylesheet_entries = stylesheet_collector::find_stylesheets(&dom);
-        let stylesheets = stylesheet_collector::resolve_inline_only(&stylesheet_entries);
+        let stylesheets = stylesheet_collector::navigation_inline_styles(&dom);
 
         let runtime = BrowserJsRuntime::with_options(
             dom,
@@ -634,8 +633,7 @@ impl Page {
     pub fn reload_html(&mut self, html: &str, url: &str) {
         let dom = crate::html_parser::parse_html(html);
         let scripts = script_runner::find_scripts(&dom);
-        let stylesheet_entries = stylesheet_collector::find_stylesheets(&dom);
-        let stylesheets = stylesheet_collector::resolve_inline_only(&stylesheet_entries);
+        let stylesheets = stylesheet_collector::navigation_inline_styles(&dom);
 
         // Swap DOM in existing runtime (no new V8 isolate needed)
         self.event_loop.runtime_mut().replace_dom(dom, stylesheets);
@@ -675,6 +673,126 @@ impl Page {
                 .event_loop
                 .execute_script("globalThis.__browser_oxide._setCurrentScript(null)");
         }
+    }
+
+    /// Replace the page's content with new HTML, executing both inline and
+    /// external scripts and dispatching standard lifecycle events (DOMContentLoaded, load).
+    pub async fn reload_html_async(
+        &mut self,
+        html: &str,
+        url: &str,
+        client: Option<&crate::net::HttpClient>,
+    ) {
+        self.reset_for_reuse();
+
+        let dom = crate::html_parser::parse_html(html);
+        let scripts = script_runner::find_scripts(&dom);
+        let stylesheets = stylesheet_collector::navigation_inline_styles(&dom);
+
+        // Swap DOM in existing runtime
+        self.event_loop.runtime_mut().replace_dom(dom, stylesheets);
+
+        // Drop old iframe children
+        self.children.clear();
+
+        // Update URL
+        self.url = url.to_string();
+        let url_js = url.replace('\\', "\\\\").replace('\'', "\\'");
+        self.event_loop
+            .execute_script(&format!(
+                "if (globalThis.__bo_set_location) {{ globalThis.__bo_set_location('{}'); }} else {{ location.href = '{}'; }} if (globalThis._browser_oxide) globalThis._browser_oxide.__pendingNavigation = null; try {{ globalThis.__pendingNavigation = null; }} catch(_) {{}}",
+                url_js, url_js
+            ))
+            .ok();
+        self.event_loop.reset_nav_pending();
+
+        // Execute classic scripts first, then module scripts (matches standard browser deferral)
+        for pass_module in [false, true] {
+            for (i, script) in scripts
+                .iter()
+                .filter(|s| s.is_module == pass_module)
+                .enumerate()
+            {
+                if let Some(src) = &script.src {
+                    if let Some(c) = client {
+                        if let Some(full_url) = Self::resolve_url(url, src) {
+                            if let Ok(parsed_url) = url::Url::parse(&full_url) {
+                                if let Err(violated) =
+                                    crate::js_runtime::extensions::fetch_ext::check_csp(
+                                        crate::net::csp::Directive::ScriptSrcElem,
+                                        &parsed_url,
+                                        script.nonce.as_deref(),
+                                        true,
+                                    )
+                                {
+                                    eprintln!(
+                                        "[csp] Refused to load the script '{}' because it violates CSP directive: \"{}\".",
+                                        full_url, violated
+                                    );
+                                    continue;
+                                }
+                            }
+                            match c.get_follow(&full_url, 10).await {
+                                Ok(resp) => {
+                                    let code = resp.text();
+                                    let _ = self.event_loop.execute_script(&format!(
+                                        "globalThis.__browser_oxide._setCurrentScript(globalThis.__browser_oxide._wrapNode({}))",
+                                        script.node_id
+                                    ));
+                                    if let Err(e) = self.event_loop.execute_script(&code) {
+                                        tracing::warn!(script_src = %src, error = %e, "Script error in external script");
+                                    }
+                                    let _ = self.event_loop.execute_script(
+                                        "globalThis.__browser_oxide._setCurrentScript(null)",
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(script_src = %src, error = %e, "Failed to fetch script");
+                                }
+                            }
+                        }
+                    }
+                } else if !script.code.trim().is_empty() {
+                    let _ = self.event_loop.execute_script(&format!(
+                        "globalThis.__browser_oxide._setCurrentScript(globalThis.__browser_oxide._wrapNode({}))",
+                        script.node_id
+                    ));
+                    if let Err(e) = self
+                        .event_loop
+                        .execute_script_with_name(&script.code, &self.url)
+                    {
+                        tracing::warn!(script_index = i, error = %e, "Script error in inline script");
+                    }
+                    let _ = self
+                        .event_loop
+                        .execute_script("globalThis.__browser_oxide._setCurrentScript(null)");
+                }
+            }
+        }
+
+        // Fire DOMContentLoaded and load events
+        self.event_loop
+            .execute_script("globalThis._browser_oxide.__documentReadyState = 'loading';")
+            .ok();
+        self.event_loop
+            .execute_script(
+                "document.dispatchEvent(new Event('DOMContentLoaded', {bubbles: true}));",
+            )
+            .ok();
+        self.event_loop
+            .execute_script("globalThis._browser_oxide.__documentReadyState = 'interactive';")
+            .ok();
+        self.event_loop
+            .execute_script("window.dispatchEvent(new Event('load'));")
+            .ok();
+        self.event_loop
+            .execute_script("globalThis._browser_oxide.__documentReadyState = 'complete';")
+            .ok();
+
+        let _ = self
+            .event_loop
+            .run_until_idle(std::time::Duration::from_millis(4000))
+            .await;
     }
 
     /// Settle any pending synthetic navigation queued by JS (e.g. form submission,
@@ -765,10 +883,7 @@ impl Page {
 
         let html = resp.text();
         let resp_url = resp.url.clone();
-        self.reload_html(&html, &resp_url);
-        let _ = self
-            .event_loop
-            .run_until_idle(Duration::from_millis(500))
+        self.reload_html_async(&html, &resp_url, Some(&client))
             .await;
 
         Ok(true)
@@ -808,10 +923,9 @@ impl Page {
             }
         }
 
-        // Find scripts and stylesheets before handing DOM to runtime
+        // Find scripts before handing DOM to runtime
         let scripts = script_runner::find_scripts(&dom);
-        let stylesheet_entries = stylesheet_collector::find_stylesheets(&dom);
-        let stylesheets = stylesheet_collector::resolve_inline_only(&stylesheet_entries);
+        let stylesheets = stylesheet_collector::navigation_inline_styles(&dom);
 
         let runtime = BrowserJsRuntime::with_options(
             dom,
@@ -1124,6 +1238,77 @@ impl Page {
             .unwrap_or_default()
     }
 
+    /// Load the current document's stylesheets for a requested screenshot.
+    /// This is separate from navigation so ordinary page actions do not fetch CSS.
+    pub async fn load_screenshot_stylesheets(
+        &mut self,
+        client: &crate::net::HttpClient,
+    ) -> Result<Vec<String>, String> {
+        let entries = {
+            let state = self.event_loop.runtime_mut().op_state();
+            let state = state.borrow();
+            let dom = &state.borrow::<crate::js_runtime::state::DomState>().dom;
+            stylesheet_collector::find_stylesheets(dom)
+        };
+        let requests = entries.iter().map(|entry| async {
+            match entry {
+                stylesheet_collector::StylesheetEntry::Inline(css) => Ok(css.clone()),
+                stylesheet_collector::StylesheetEntry::External(href) => {
+                    let url = Self::resolve_url(&self.url, href)
+                        .ok_or_else(|| format!("Invalid stylesheet URL: {href}"))?;
+                    let response = client
+                        .get_follow(&url, 10)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !response.ok() {
+                        return Err(format!(
+                            "Stylesheet request failed with status {}",
+                            response.status
+                        ));
+                    }
+                    Ok(response.text())
+                }
+            }
+        });
+        futures_util::future::join_all(requests)
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    /// Produce an experimental raster preview on demand.
+    ///
+    /// This does not yet implement the full CSS painting model and must not be
+    /// treated as a faithful page screenshot.
+    pub async fn render_screenshot_preview(
+        &mut self,
+        client: &crate::net::HttpClient,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Err("Invalid preview dimensions".into());
+        }
+        let stylesheets = self.load_screenshot_stylesheets(client).await?;
+        let state = self.event_loop.runtime_mut().op_state();
+        let state = state.borrow();
+        let dom = &state.borrow::<crate::js_runtime::state::DomState>().dom;
+        let media = crate::css_cascade::MediaFeatures {
+            width: f64::from(width),
+            height: f64::from(height),
+            ..Default::default()
+        };
+        let styles =
+            crate::layout::style_resolver::resolve_styles_for_media(dom, &stylesheets, &media);
+        let mut layout = crate::layout::LayoutEngine::new(crate::layout::Viewport::new(
+            width as f32,
+            height as f32,
+        ));
+        let commands = crate::layout::paint::build_display_list(dom, &styles, &mut layout);
+        crate::layout::paint::rasterize_preview(&commands, width, height)
+            .ok_or_else(|| "Could not create preview".to_string())
+    }
+
     /// Get text content of the body.
     pub fn text_content(&mut self) -> String {
         self.evaluate("document.body ? document.body.textContent : ''")
@@ -1379,6 +1564,11 @@ impl Page {
         }
     }
 
+    /// Return messages recorded by the page console.
+    pub fn console_messages(&mut self) -> Vec<crate::js_runtime::state::ConsoleMessage> {
+        self.event_loop.runtime_mut().console_output()
+    }
+
     /// Navigate to a URL using an HTTP client (real network request).
     /// Simple single-GET helper used by tests that don't need stealth or
     /// challenge handling. For production flows use [`Page::navigate`].
@@ -1519,8 +1709,12 @@ impl Page {
         init_scripts: Vec<String>,
         solvers: std::sync::Arc<[std::sync::Arc<dyn crate::ChallengeSolver>]>,
     ) -> Result<Self, deno_core::error::AnyError> {
+        let _t_prof = std::time::Instant::now();
         let client = crate::net::HttpClient::shared(&profile)
             .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?;
+        if std::env::var("BROWSER_OXIDE_BUILD_PROFILE").is_ok() {
+            eprintln!("[bp] client init {}ms", _t_prof.elapsed().as_millis());
+        }
 
         // Shared cold+warm cross-domain cookie-collision scrub (opt-in via
         // BROWSER_OXIDE_COOKIE_COLLISION_PAIRS). See `scrub_cookie_collision`.
@@ -1535,10 +1729,18 @@ impl Page {
         let debug_nav = std::env::var("BROWSER_OXIDE_DEBUG_NAV").is_ok();
 
         tracing::debug!(url = %url, "navigate initial fetch");
+        let _t_fetch = std::time::Instant::now();
         let resp = client
             .get_follow(url, 10)
             .await
             .map_err(|e| deno_core::error::AnyError::msg(e.to_string()))?;
+        if std::env::var("BROWSER_OXIDE_BUILD_PROFILE").is_ok() {
+            eprintln!(
+                "[bp] initial fetch {}ms (status {})",
+                _t_fetch.elapsed().as_millis(),
+                resp.status
+            );
+        }
 
         if resp.status == 498 || resp.status == 403 || resp.status == 429 {
             eprintln!(
@@ -1929,38 +2131,6 @@ impl Page {
         // the CSP block lifted from the cold path without a refactor.
         let dom = crate::html_parser::parse_html(&html);
         let scripts_meta = script_runner::find_scripts(&dom);
-        let stylesheet_entries = stylesheet_collector::find_stylesheets(&dom);
-
-        // Parallel fetch external CSS + external scripts. Mirrors the
-        // cold build path; we only inline the bits we actually need
-        // here so this method stays self-contained.
-        let mut inline_css: Vec<String> = Vec::new();
-        let css_futures: Vec<_> = stylesheet_entries
-            .iter()
-            .filter_map(|entry| match entry {
-                stylesheet_collector::StylesheetEntry::Inline(css) => {
-                    inline_css.push(css.clone());
-                    None
-                }
-                stylesheet_collector::StylesheetEntry::External(href) => {
-                    let full_url = Self::resolve_url(&resp_url, href)?;
-                    let client = client.clone();
-                    Some(async move {
-                        match client.get(&full_url).await {
-                            Ok(r) if r.ok() => {
-                                let text = r.text();
-                                if !text.trim_start().starts_with("<!") {
-                                    Some((text, r.timings.clone()))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    })
-                }
-            })
-            .collect();
         let script_futures: Vec<_> = scripts_meta
             .iter()
             .enumerate()
@@ -2034,19 +2204,15 @@ impl Page {
                 })
             })
             .collect();
-        let (fetched_css, fetched_scripts) = futures_util::future::join(
-            futures_util::future::join_all(css_futures),
+        let ((stylesheets, css_timings), fetched_scripts) = futures_util::future::join(
+            stylesheet_collector::navigation_styles(&dom, &resp_url, &client),
             futures_util::future::join_all(script_futures),
         )
         .await;
         wmark!("subresources fetched");
 
         let mut all_timings = vec![timings];
-        let mut stylesheets = inline_css;
-        for r in fetched_css.into_iter().flatten() {
-            stylesheets.push(r.0);
-            all_timings.push(r.1);
-        }
+        all_timings.extend(css_timings);
         let mut prefetched: std::collections::HashMap<usize, String> =
             std::collections::HashMap::new();
         for r in fetched_scripts.into_iter().flatten() {
@@ -2527,8 +2693,54 @@ impl Page {
                 let remaining = nav_budget.saturating_sub(nav_t0.elapsed());
                 remaining.max(Duration::from_secs(8))
             };
-            if let Err(e) = page.event_loop().run_until_idle(drain_timeout).await {
-                tracing::warn!(error = %e, "navigate event loop error");
+            // Drain in slices and stop as soon as the document is done.
+            //
+            // A single `run_until_idle(drain_timeout)` only returns when the
+            // loop has NOTHING left to do, and a page carrying an invisible
+            // reCAPTCHA badge never reaches that state — the widget polls
+            // forever — so every such navigation burned the whole budget
+            // (~12 s here) for nothing. A challenge page is different: it is
+            // still working, so it keeps the full budget.
+            let drain_started = std::time::Instant::now();
+            // Consecutive "done" slices required before leaving early. One is
+            // too eager: the document reports complete while the page's own
+            // async work (e.g. a widget's first `execute()`) is still in
+            // flight, and leaving then just moves the wait into the caller.
+            const DONE_SLICES: u32 = 3;
+            let mut done_streak: u32 = 0;
+            let early_exit_allowed = !(started_as_interstitial_challenge
+                || started_as_seccpt_challenge
+                || started_as_managed_challenge
+                || started_as_awswaf_challenge);
+            loop {
+                let elapsed = drain_started.elapsed();
+                if elapsed >= drain_timeout {
+                    break;
+                }
+                let slice = std::cmp::min(
+                    Duration::from_millis(200),
+                    drain_timeout.saturating_sub(elapsed),
+                );
+                if let Err(e) = page.event_loop().run_until_idle(slice).await {
+                    tracing::warn!(error = %e, "navigate event loop error");
+                    break;
+                }
+                if early_exit_allowed {
+                    let done = page
+                        .event_loop()
+                        .execute_script(
+                            "document.readyState === 'complete' && !(globalThis.__pendingNavigation)",
+                        )
+                        .unwrap_or_default();
+                    if done.trim() == "true" {
+                        done_streak += 1;
+                        if done_streak >= DONE_SLICES {
+                            break;
+                        }
+                    } else {
+                        done_streak = 0;
+                    }
+                }
             }
 
             // If the watcher fired (or if we reached idle naturally), ensure
@@ -2613,7 +2825,22 @@ impl Page {
                     }
                 }
 
-                if !is_chl && body_len > 50 * 1024 {
+                // FAST-EXIT. The old gate required `body_len > 50 KB`, which
+                // meant every small, clean page (a 9.7 KB page carrying an
+                // invisible reCAPTCHA badge, say) spun out the whole remaining
+                // budget — ~12 s of pure waiting per navigation.
+                //
+                // The size gate was there to keep *unrecognised* challenge
+                // stubs from being returned before their JS redirect. That is
+                // better expressed directly: refuse to fast-exit while a
+                // navigation is pending. A challenge that has asked to
+                // re-navigate keeps waiting regardless of body size, and a page
+                // that asked for nothing is safe to return at any size.
+                let pending_before_exit = page
+                    .event_loop()
+                    .execute_script(PENDING_NAV_JS)
+                    .unwrap_or_default();
+                if !is_chl && pending_before_exit.is_empty() {
                     let ready_state = page
                         .event_loop()
                         .execute_script("document.readyState")
@@ -2621,13 +2848,13 @@ impl Page {
                     let ready_state = ready_state.trim().trim_matches('"');
                     if ready_state == "complete" {
                         eprintln!(
-                            "[navigate] fast-exit on iter={} (body={}KB, no CHL, readyState=complete)",
+                            "[navigate] fast-exit on iter={} (body={}KB, no CHL, no pending nav, readyState=complete)",
                             iter,
                             body_len / 1024
                         );
                         return Ok(page);
                     }
-                    if !budget_extended {
+                    if !budget_extended && body_len > 50 * 1024 {
                         nav_budget += nav_budget_extend;
                         budget_extended = true;
                         eprintln!(
@@ -3630,40 +3857,7 @@ impl Page {
         }
         let dom = crate::html_parser::parse_html(html);
         let scripts = script_runner::find_scripts(&dom);
-        let stylesheet_entries = stylesheet_collector::find_stylesheets(&dom);
-        mark!("parse_html + find_scripts + find_stylesheets");
-
-        // Fetch ALL external stylesheets in parallel
-        let mut inline_css = Vec::new();
-        let css_futures: Vec<_> = stylesheet_entries
-            .iter()
-            .filter_map(|entry| match entry {
-                stylesheet_collector::StylesheetEntry::Inline(css) => {
-                    inline_css.push(css.clone());
-                    None
-                }
-                stylesheet_collector::StylesheetEntry::External(href) => {
-                    let full_url = Self::resolve_url(url, href)?;
-                    let client = client.clone();
-                    Some(async move {
-                        match client.get(&full_url).await {
-                            Ok(resp) if resp.ok() => {
-                                let text = resp.text();
-                                if !text.trim_start().starts_with("<!") {
-                                    Some((text, resp.timings.clone()))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => {
-                                tracing::warn!(url = %full_url, "Failed to fetch stylesheet");
-                                None
-                            }
-                        }
-                    })
-                }
-            })
-            .collect();
+        mark!("parse_html + find_scripts");
 
         // Pre-fetch ALL external scripts in parallel (execute later in document order)
         let script_futures: Vec<_> = scripts
@@ -3779,22 +3973,14 @@ impl Page {
             })
             .collect();
 
-        // Await all fetches in parallel
-        let (fetched_css_results, fetched_scripts_results) = futures_util::future::join(
-            futures_util::future::join_all(css_futures),
+        let ((stylesheets, css_timings), fetched_scripts_results) = futures_util::future::join(
+            stylesheet_collector::navigation_styles(&dom, url, client),
             futures_util::future::join_all(script_futures),
         )
         .await;
-        mark!("subresource fetch join (css + scripts)");
+        mark!("subresource fetch join");
 
-        let mut all_timings = Vec::new();
-
-        // Build stylesheet list: inline first, then fetched external
-        let mut stylesheets = inline_css;
-        for (css, timings) in fetched_css_results.into_iter().flatten() {
-            stylesheets.push(css);
-            all_timings.push(timings);
-        }
+        let mut all_timings = css_timings;
 
         // Build pre-fetched script map
         let mut prefetched = std::collections::HashMap::new();
@@ -4314,6 +4500,36 @@ impl Page {
         }
         mark!("build-phase run_until_idle");
 
+        // Start any queued cross-origin frames (see iframe_bootstrap.js). Deliberately AFTER the parent's drain: fetching
+        // and running a framed document inline would consume the navigation
+        // deadline above and leave the parent unrendered. Real browsers run a
+        // frame in its own task, so the parent's load event never waits on it —
+        // this matches that ordering. Widgets that need the frame (reCAPTCHA
+        // v3's anchor) wait on its `load` event, which materialization fires.
+        if std::env::var("BROWSER_OXIDE_CROSS_ORIGIN_IFRAMES").as_deref() != Ok("0") {
+            for _ in 0..4 {
+                let started = event_loop
+                    .execute_script(
+                        "globalThis.__bo_materializeFrames ? __bo_materializeFrames(4) : 0",
+                    )
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                if started == 0 {
+                    break;
+                }
+                // A frame's scripts run synchronously inside the materializer
+                // (`op_eval_in_child_realm`), and its `load` is dispatched on a
+                // microtask — so this drain only needs to flush that, not to
+                // wait for the frame's own polling. An 8 s budget here cost
+                // ~8.8 s of every navigation on pages with a reCAPTCHA badge.
+                if let Err(e) = event_loop.run_until_idle(Duration::from_millis(1200)).await {
+                    tracing::warn!(error = %e, "Event loop error while starting frames");
+                }
+            }
+            mark!("build-phase frames");
+        }
+
         // Log errors captured during script execution
         if let Ok(errors) = event_loop.execute_script("JSON.stringify(window.__scriptErrors || [])")
         {
@@ -4392,6 +4608,15 @@ impl Page {
             } else if let Some(src) = &info.src {
                 if !src.is_empty() && !src.starts_with("javascript:") {
                     if let Some(full_src) = Self::resolve_url(url, src) {
+                        // A cross-origin frame is materialized INSIDE this
+                        // isolate by `iframe_bootstrap.js` (real parsed
+                        // document in the shared arena). Building a second
+                        // isolate for it as well would fetch and execute the
+                        // same document twice — reCAPTCHA's anchor pulls 860 KB
+                        // of JS, so that is a real cost for no benefit.
+                        if cross_origin_frames_enabled() && Self::is_cross_origin(url, &full_src) {
+                            continue;
+                        }
                         match iframe::ChildIframe::from_url(
                             info.node_id,
                             &full_src,
@@ -4436,6 +4661,20 @@ impl Page {
             children,
             solvers: std::sync::Arc::from(Vec::<std::sync::Arc<dyn crate::ChallengeSolver>>::new()),
         })
+    }
+
+    /// Whether cross-origin frames are materialized inside this isolate (the
+    /// default) rather than as a separate child isolate.
+    fn is_cross_origin(base: &str, other: &str) -> bool {
+        let origin = |u: &str| -> Option<String> {
+            url::Url::parse(u)
+                .ok()
+                .map(|p| p.origin().ascii_serialization())
+        };
+        match (origin(base), origin(other)) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
     }
 
     /// Consume the page and return the DOM.
@@ -5159,4 +5398,9 @@ mod tests {
         assert_eq!(host_budget_default_ms(Some("other.test")), 15_000);
         std::env::remove_var("BROWSER_OXIDE_HOST_BUDGET_MS");
     }
+}
+
+/// Cross-origin frame materialization is on unless explicitly disabled.
+fn cross_origin_frames_enabled() -> bool {
+    std::env::var("BROWSER_OXIDE_CROSS_ORIGIN_IFRAMES").as_deref() != Ok("0")
 }

@@ -578,6 +578,7 @@
         '_customElementsRegistry',
         '__bootstrap',
         '__browser_oxide',
+        '__bo_iframe',
         '__syncCookiesFromNet',
         '__documentReadyState',
         '__drainCspViolations',

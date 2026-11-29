@@ -137,13 +137,34 @@ pub fn op_blob_revoke(#[string] url: String) {
 #[op2]
 #[string]
 pub fn op_worker_sync_fetch(#[string] url: String) -> String {
-    // Clone this worker thread's fetch client (seeded by op_worker_spawn
-    // from the page's profile + shared cookie jar — F3) so the helper
-    // thread inherits the correct identity + cookies. The chrome_148_linux
-    // fallback is now only reached if the worker was spawned with no
-    // profile at all (it used to be the common case, leaking a Linux UA).
+    // Build a FRESH client that shares the page's identity, cookie jar and
+    // caches — do NOT reuse the shared `FETCH_CLIENT` object.
+    //
+    // Its pooled connections have reader/writer tasks on the MAIN runtime.
+    // This op blocks that runtime while it waits for the helper thread, so
+    // awaiting a pooled connection here deadlocks: the fetch never completes
+    // and the caller sits on the 30 s timeout. That is exactly what stalled
+    // reCAPTCHA's anchor frame — it spawns `api2/webworker.js` during setup,
+    // `Worker` fetches the script through this op, and the whole isolate froze
+    // for the timeout before the widget could continue.
+    //
+    // `op_net_fetch_sync` documents the same hazard and solves it the same way.
     let client = match crate::js_runtime::extensions::fetch_ext::fetch_client() {
-        Some(c) => c,
+        Some(main) => {
+            match crate::net::HttpClient::new_with_shared_state(
+                main.profile(),
+                main.cookies(),
+                main.accept_ch_origins(),
+                main.dns_cache(),
+                main.alt_svc_cache(),
+            ) {
+                Ok(c) => c,
+                Err(_) => match crate::net::HttpClient::new(main.profile()) {
+                    Ok(c) => c,
+                    Err(_) => return String::new(),
+                },
+            }
+        }
         None => match crate::net::HttpClient::new(&crate::stealth::chrome_148_linux()) {
             Ok(c) => c,
             Err(_) => return String::new(),

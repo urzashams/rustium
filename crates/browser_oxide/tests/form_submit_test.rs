@@ -9,6 +9,7 @@ struct TestServer {
     pub post_received_body: Arc<tokio::sync::Mutex<String>>,
     #[allow(dead_code, reason = "Tracks total requests served by test server")]
     pub req_count: Arc<AtomicUsize>,
+    pub css_requests: Arc<AtomicUsize>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
@@ -21,6 +22,8 @@ impl TestServer {
         let post_body_clone = post_received_body.clone();
         let req_count = Arc::new(AtomicUsize::new(0));
         let req_count_clone = req_count.clone();
+        let css_requests = Arc::new(AtomicUsize::new(0));
+        let css_requests_clone = css_requests.clone();
 
         let handle = tokio::spawn(async move {
             loop {
@@ -30,6 +33,7 @@ impl TestServer {
                 };
                 let body_store = post_body_clone.clone();
                 let counter = req_count_clone.clone();
+                let css_counter = css_requests_clone.clone();
 
                 tokio::spawn(async move {
                     counter.fetch_add(1, Ordering::SeqCst);
@@ -95,6 +99,11 @@ impl TestServer {
                                 path
                             ),
                         )
+                    } else if req_str.starts_with("GET /styled") {
+                        ("200 OK", "<html><head><link rel='stylesheet' href='/page.css'></head><body><div class='target'>Hello</div></body></html>".to_string())
+                    } else if req_str.starts_with("GET /page.css") {
+                        css_counter.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", ".target { color: rgb(255, 0, 0); }".to_string())
                     } else if req_str.starts_with("GET /about") {
                         (
                             "200 OK",
@@ -120,9 +129,90 @@ impl TestServer {
             base_url,
             post_received_body,
             req_count,
+            css_requests,
             _handle: handle,
         }
     }
+}
+
+#[tokio::test]
+async fn navigation_does_not_fetch_stylesheets() {
+    let _deferred = browser_oxide::stylesheet_collector::defer_stylesheets_for_thread();
+    let server = TestServer::start().await;
+    let url = format!("{}/styled", server.base_url);
+    let profile = browser_oxide::stealth::chrome_148_linux();
+    let mut page = Page::navigate_pure(&url, profile, 1).await.unwrap();
+    assert_eq!(server.css_requests.load(Ordering::SeqCst), 0);
+    page.navigate_warm(&url).await.unwrap();
+    assert_eq!(server.css_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn iframe_navigation_does_not_fetch_stylesheets() {
+    let _deferred = browser_oxide::stylesheet_collector::defer_stylesheets_for_thread();
+    let server = TestServer::start().await;
+    let url = format!("{}/styled", server.base_url);
+    let profile = browser_oxide::stealth::chrome_148_linux();
+    let client = browser_oxide::net::HttpClient::shared(&profile).unwrap();
+    let _iframe = browser_oxide::iframe::ChildIframe::from_url(
+        browser_oxide::dom::NodeId::from_raw(1),
+        &url,
+        &client,
+        Some(&profile),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.css_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stylesheets_load_only_when_requested_for_screenshot() {
+    let _deferred = browser_oxide::stylesheet_collector::defer_stylesheets_for_thread();
+    let server = TestServer::start().await;
+    let url = format!("{}/index.html", server.base_url);
+    let profile = browser_oxide::stealth::chrome_148_linux();
+    let client = browser_oxide::net::HttpClient::shared(&profile).unwrap();
+    let mut page = Page::from_html("<html><body></body></html>", None)
+        .await
+        .unwrap();
+    page.reload_html_async(
+        "<html><head><style>.target { color: blue }</style><link rel='stylesheet' href='/page.css'></head><body><div class='target'></div></body></html>",
+        &url,
+        Some(&client),
+    ).await;
+    assert_eq!(server.req_count.load(Ordering::SeqCst), 0);
+    let stylesheets = page.load_screenshot_stylesheets(&client).await.unwrap();
+    assert_eq!(server.req_count.load(Ordering::SeqCst), 1);
+    assert!(stylesheets[0].contains("color: blue"));
+    assert!(stylesheets[1].contains("rgb(255, 0, 0)"));
+    let preview = page
+        .render_screenshot_preview(&client, 320, 240)
+        .await
+        .unwrap();
+    assert_eq!(server.css_requests.load(Ordering::SeqCst), 2);
+    let image = image::load_from_memory(&preview).unwrap();
+    assert_eq!((image.width(), image.height()), (320, 240));
+}
+
+#[tokio::test]
+async fn deferred_navigation_does_not_compute_inline_styles() {
+    let _deferred = browser_oxide::stylesheet_collector::defer_stylesheets_for_thread();
+    let mut page = Page::from_html(
+        "<div id='target' style='width: 37px; color: red'>test</div>",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        page.evaluate("getComputedStyle(document.getElementById('target')).color")
+            .unwrap(),
+        "red"
+    );
+    assert_ne!(
+        page.evaluate("document.getElementById('target').getBoundingClientRect().width")
+            .unwrap(),
+        "37"
+    );
 }
 
 #[tokio::test]

@@ -1022,6 +1022,72 @@ async fn api_dynamic_script_src_property() {
     );
 }
 
+#[tokio::test]
+async fn api_script_src_accepts_trusted_url() {
+    assert_eq!(
+        check(
+            r#"
+        const policy = trustedTypes.createPolicy('script-test', { createScriptURL: s => s });
+        const script = document.createElement('script');
+        script.src = policy.createScriptURL('/chunk.js');
+        script.getAttribute('src')
+    "#
+        )
+        .await,
+        "/chunk.js"
+    );
+}
+
+#[tokio::test]
+async fn text_node_updates_are_visible_in_parent() {
+    assert_eq!(
+        check(
+            r#"
+        const node = document.createTextNode('before');
+        document.body.appendChild(node);
+        node.nodeValue = 'after';
+        document.body.textContent.includes('after') && node.data === 'after'
+    "#
+        )
+        .await,
+        "true"
+    );
+}
+
+#[tokio::test]
+async fn text_and_comment_nodes_can_remove_themselves() {
+    assert_eq!(
+        check(
+            r#"
+        const text = document.createTextNode('text');
+        const comment = document.createComment('comment');
+        document.body.appendChild(text);
+        document.body.appendChild(comment);
+        text.remove();
+        comment.remove();
+        text.parentNode === null && comment.parentNode === null
+    "#
+        )
+        .await,
+        "true"
+    );
+}
+
+#[tokio::test]
+async fn oversized_document_cookie_is_ignored() {
+    assert_eq!(
+        check_secure(
+            r#"
+        document.cookie = 'limit_test=small; path=/';
+        document.cookie = 'limit_test=' + 'x'.repeat(4096) + '; path=/';
+        document.cookie.includes('limit_test=small')
+    "#
+        )
+        .await,
+        "true"
+    );
+}
+
 // document.cookie read/write
 #[tokio::test]
 async fn api_document_cookie_readwrite() {

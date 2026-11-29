@@ -7,6 +7,8 @@ pub struct CdpRequest {
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,
+    #[serde(default, rename = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 /// A CDP JSON-RPC response to the client.
@@ -14,6 +16,8 @@ pub struct CdpRequest {
 pub struct CdpResponse {
     pub id: u64,
     pub result: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 /// A CDP event pushed to the client (no id).
@@ -21,6 +25,8 @@ pub struct CdpResponse {
 pub struct CdpEvent {
     pub method: String,
     pub params: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 /// A CDP error response.
@@ -28,6 +34,8 @@ pub struct CdpEvent {
 pub struct CdpError {
     pub id: u64,
     pub error: CdpErrorDetail,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,13 +46,26 @@ pub struct CdpErrorDetail {
 
 impl CdpResponse {
     pub fn ok(id: u64, result: serde_json::Value) -> Self {
-        Self { id, result }
+        Self {
+            id,
+            result,
+            session_id: None,
+        }
+    }
+
+    pub fn with_session(id: u64, result: serde_json::Value, session_id: Option<String>) -> Self {
+        Self {
+            id,
+            result,
+            session_id,
+        }
     }
 
     pub fn empty(id: u64) -> Self {
         Self {
             id,
             result: serde_json::json!({}),
+            session_id: None,
         }
     }
 }
@@ -57,6 +78,7 @@ impl CdpError {
                 code: -32601,
                 message: format!("'{}' wasn't found", method),
             },
+            session_id: None,
         }
     }
 
@@ -67,6 +89,7 @@ impl CdpError {
                 code: -32603,
                 message: msg.to_string(),
             },
+            session_id: None,
         }
     }
 }
@@ -76,6 +99,19 @@ impl CdpEvent {
         Self {
             method: method.to_string(),
             params,
+            session_id: None,
+        }
+    }
+
+    pub fn with_session(
+        method: &str,
+        params: serde_json::Value,
+        session_id: Option<String>,
+    ) -> Self {
+        Self {
+            method: method.to_string(),
+            params,
+            session_id,
         }
     }
 }
