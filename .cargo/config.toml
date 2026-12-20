@@ -21,8 +21,4 @@
 
 [env]
 RUST_MIN_STACK = "67108864"
-SKIA_BINARIES_URL = "file:///home/paseo/.cache/skia-binaries/skia-binaries-{key}.tar.gz"
-LIBCLANG_PATH = "/home/paseo/.local/usr/lib/llvm-16/lib"
-CMAKE_GENERATOR = "Ninja"
-BINDGEN_EXTRA_CLANG_ARGS = "-I/home/paseo/.local/usr/include -I/home/paseo/.local/usr/include/x86_64-linux-gnu"
 
