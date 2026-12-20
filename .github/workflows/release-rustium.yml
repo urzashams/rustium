@@ -33,7 +33,7 @@ jobs:
           trap 'kill "$browser_pid" 2>/dev/null || true' EXIT
           curl --retry 20 --retry-connrefused --retry-delay 1 --max-time 5 \
             -fsS http://127.0.0.1:9222/json/version |
-            jq -e '.webSocketDebuggerUrl | startswith("ws://127.0.0.1:9222/")'
+            jq -e '.webSocketDebuggerUrl | . == "ws://127.0.0.1:9222"'
 
       - name: Package Rustium
         run: |
